@@ -1,0 +1,651 @@
+const state = {
+  user: null,
+  groups: [],
+  currentGroupId: Number(localStorage.getItem("active_group_id")) || null,
+  commonGames: [],
+  winnerAppId: null,
+  steamFriends: [],
+  friendsLoaded: false,
+};
+
+// --- Helpers ---
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}
+
+function showToast(message, type = "ok") {
+  const container = document.getElementById("toastContainer");
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+async function api(url, options = {}) {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    throw new Error(data?.detail || `Error HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function avatarHtml(url, name) {
+  if (url) {
+    return `<img class="avatar" src="${escapeHtml(url)}" alt="${escapeHtml(name)}" />`;
+  }
+  const initial = (name || "?").trim().charAt(0).toUpperCase();
+  return `<span class="avatar">${escapeHtml(initial)}</span>`;
+}
+
+function getActiveGroup() {
+  return state.groups.find((g) => g.id === state.currentGroupId) || null;
+}
+
+function setActiveGroup(groupId) {
+  state.currentGroupId = groupId;
+  if (groupId) {
+    localStorage.setItem("active_group_id", String(groupId));
+  } else {
+    localStorage.removeItem("active_group_id");
+  }
+  state.commonGames = [];
+  state.winnerAppId = null;
+  resetResultsView();
+}
+
+// --- Inicialización y manejo de links de invitación ---
+async function init() {
+  const params = new URLSearchParams(window.location.search);
+  const joinFromUrl = params.get("join");
+  if (joinFromUrl) {
+    sessionStorage.setItem("pending_join_code", joinFromUrl.trim().toUpperCase());
+  }
+
+  try {
+    const auth = await api("/auth/me");
+    if (!auth.authenticated) {
+      renderLoginView();
+      return;
+    }
+    state.user = auth.user;
+    renderUserbar();
+
+    // Si venía con un link de invitación, unirlo automáticamente tras iniciar sesión
+    const pendingCode = sessionStorage.getItem("pending_join_code");
+    if (pendingCode) {
+      sessionStorage.removeItem("pending_join_code");
+      history.replaceState(null, "", "/");
+      try {
+        const joined = await api(`/api/groups/join/${encodeURIComponent(pendingCode)}`, {
+          method: "POST",
+        });
+        setActiveGroup(joined.id);
+        showToast(`Te uniste al grupo "${joined.name}"`);
+      } catch (err) {
+        showToast(`No se pudo usar la invitación: ${err.message}`, "err");
+      }
+    }
+
+    document.getElementById("loginView").classList.add("hidden");
+    document.getElementById("appView").classList.remove("hidden");
+
+    if (!state.user.steam_id) {
+      document.getElementById("missingSteamCard").classList.remove("hidden");
+    }
+
+    await loadGroups();
+  } catch (err) {
+    showToast(`Error conectando con el servidor: ${err.message}`, "err");
+  }
+}
+
+function renderLoginView() {
+  document.getElementById("loginView").classList.remove("hidden");
+  document.getElementById("appView").classList.add("hidden");
+  document.getElementById("userbar").innerHTML = "";
+
+  const pendingCode = sessionStorage.getItem("pending_join_code");
+  const banner = document.getElementById("inviteBanner");
+  if (pendingCode) {
+    banner.textContent = `Te invitaron a un grupo (código ${pendingCode}). Inicia sesión con Discord para unirte automáticamente.`;
+    banner.classList.remove("hidden");
+  }
+}
+
+function renderUserbar() {
+  const u = state.user;
+  document.getElementById("userbar").innerHTML = `
+    <div class="user-chip">
+      ${avatarHtml(u.avatar_url, u.username)}
+      <div class="user-meta">
+        <strong>${escapeHtml(u.username)}</strong>
+        <span>${u.steam_id ? `Steam: ${escapeHtml(u.steam_id)}` : "Sin Steam vinculado"}</span>
+      </div>
+    </div>
+    <button id="btnLogout" class="btn btn-secondary btn-sm">Salir</button>
+  `;
+
+  document.getElementById("btnLogout").onclick = async () => {
+    await api("/auth/logout", { method: "POST" });
+    state.user = null;
+    location.href = "/";
+  };
+}
+
+// --- Grupos ---
+async function loadGroups() {
+  const data = await api("/api/groups");
+  state.groups = data.groups || [];
+
+  if (state.groups.length && !state.groups.some((g) => g.id === state.currentGroupId)) {
+    setActiveGroup(state.groups[0].id);
+  } else if (!state.groups.length) {
+    setActiveGroup(null);
+  }
+
+  renderGroups();
+}
+
+function closeGroupPanels() {
+  document.getElementById("createGroupForm").classList.add("hidden");
+  document.getElementById("joinGroupForm").classList.add("hidden");
+}
+
+function renderGroups() {
+  const noGroups = document.getElementById("noGroupsState");
+  const toolbar = document.getElementById("groupToolbar");
+  const grid = document.getElementById("workspaceGrid");
+
+  if (!state.groups.length) {
+    noGroups.classList.remove("hidden");
+    toolbar.classList.add("hidden");
+    grid.classList.add("hidden");
+    return;
+  }
+
+  noGroups.classList.add("hidden");
+  toolbar.classList.remove("hidden");
+  grid.classList.remove("hidden");
+
+  const select = document.getElementById("groupSelect");
+  select.innerHTML = state.groups
+    .map(
+      (g) =>
+        `<option value="${g.id}" ${g.id === state.currentGroupId ? "selected" : ""}>${escapeHtml(g.name)} (${g.members.length})</option>`
+    )
+    .join("");
+
+  const active = getActiveGroup();
+  document.getElementById("inviteCodeText").textContent = active.invite_code;
+
+  const delBtn = document.getElementById("btnDeleteGroup");
+  delBtn.classList.toggle("hidden", active.owner_id !== state.user.id);
+
+  renderMembers();
+  if (state.friendsLoaded) renderSteamFriends();
+}
+
+// --- Miembros ---
+function renderMembers() {
+  const group = getActiveGroup();
+  if (!group) return;
+
+  const inCallCount = group.members.filter((m) => m.in_call).length;
+  document.getElementById("inCallCounter").textContent = `${inCallCount} en llamada`;
+
+  const list = document.getElementById("memberList");
+  if (!group.members.length) {
+    list.innerHTML = `<div class="empty-mini">Este grupo aún no tiene miembros.</div>`;
+    return;
+  }
+
+  list.innerHTML = group.members
+    .map(
+      (m) => `
+      <div class="member-item ${m.in_call ? "is-in-call" : ""}">
+        ${avatarHtml(m.avatar_url, m.display_name)}
+        <div class="member-info">
+          <div class="member-name">
+            <span>${escapeHtml(m.display_name)}</span>
+            ${m.in_call ? `<span class="badge-call">En llamada</span>` : ""}
+          </div>
+          <div class="member-sub">${m.steam_id ? `SteamID: ${escapeHtml(m.steam_id)}` : "Sin SteamID"}</div>
+        </div>
+        <label class="toggle" title="Marcar en llamada">
+          <input type="checkbox" ${m.in_call ? "checked" : ""} onchange="toggleMember(${m.id})" />
+          <span class="slider"></span>
+        </label>
+        <button class="btn btn-ghost btn-sm" title="Quitar del grupo" onclick="removeMember(${m.id})">✕</button>
+      </div>
+    `
+    )
+    .join("");
+}
+
+window.toggleMember = async (memberId) => {
+  const group = getActiveGroup();
+  if (!group) return;
+  try {
+    const res = await api(`/api/groups/${group.id}/members/${memberId}/toggle`, {
+      method: "PATCH",
+    });
+    const member = group.members.find((m) => m.id === memberId);
+    if (member) member.in_call = res.in_call;
+    renderMembers();
+  } catch (err) {
+    showToast(err.message, "err");
+    renderMembers();
+  }
+};
+
+window.removeMember = async (memberId) => {
+  const group = getActiveGroup();
+  if (!group) return;
+  try {
+    await api(`/api/groups/${group.id}/members/${memberId}`, { method: "DELETE" });
+    group.members = group.members.filter((m) => m.id !== memberId);
+    renderGroups();
+    showToast("Miembro eliminado del grupo");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+// --- Amigos de Steam ---
+async function loadSteamFriends() {
+  const btn = document.getElementById("btnLoadFriends");
+  const container = document.getElementById("steamFriendsList");
+  btn.disabled = true;
+  btn.textContent = "Cargando...";
+  container.innerHTML = `<div class="empty-mini">Consultando tu lista de amigos en Steam...</div>`;
+
+  try {
+    const data = await api("/api/steam/friends");
+    state.steamFriends = data.friends || [];
+    state.friendsLoaded = true;
+    renderSteamFriends();
+  } catch (err) {
+    container.innerHTML = `<div class="empty-mini">${escapeHtml(err.message)}</div>`;
+    showToast(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Recargar";
+  }
+}
+
+function renderSteamFriends() {
+  const container = document.getElementById("steamFriendsList");
+  const group = getActiveGroup();
+  const query = document.getElementById("inpFilterFriends").value.trim().toLowerCase();
+
+  const existingIds = new Set((group?.members || []).map((m) => m.steam_id).filter(Boolean));
+  const filtered = state.steamFriends.filter((f) => f.name.toLowerCase().includes(query));
+
+  if (!filtered.length) {
+    container.innerHTML = `<div class="empty-mini">No se encontraron amigos con ese filtro.</div>`;
+    return;
+  }
+
+  container.innerHTML = filtered
+    .map((f) => {
+      const alreadyIn = existingIds.has(f.steam_id);
+      return `
+        <div class="friend-row">
+          ${avatarHtml(f.avatar_url, f.name)}
+          <span class="friend-row-name">${escapeHtml(f.name)}</span>
+          ${
+            alreadyIn
+              ? `<span class="muted" style="font-size:0.75rem;">En el grupo</span>`
+              : `<button class="btn btn-secondary btn-sm" onclick="addSteamFriend('${escapeHtml(f.steam_id)}', '${escapeHtml(f.name).replace(/'/g, "\\'")}')">+ Agregar</button>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+}
+
+window.addSteamFriend = async (steamId, name) => {
+  const group = getActiveGroup();
+  if (!group) return;
+  try {
+    const updated = await api(`/api/groups/${group.id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ steam_input: steamId, display_name: name }),
+    });
+    const idx = state.groups.findIndex((g) => g.id === updated.id);
+    if (idx !== -1) state.groups[idx] = updated;
+    renderGroups();
+    showToast(`${name} agregado al grupo`);
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+// --- Cálculo de juegos en común ---
+function resetResultsView() {
+  document.getElementById("gamesCounter").classList.add("hidden");
+  document.getElementById("warningsBox").classList.add("hidden");
+  document.getElementById("winnerBanner").classList.add("hidden");
+  document.getElementById("btnRandom").disabled = true;
+  document.getElementById("resultsContainer").innerHTML = `
+    <div class="empty-state">
+      Marca al menos 2 personas en llamada y pulsa <strong>Calcular intersección</strong>.
+    </div>
+  `;
+}
+
+async function calculateCommonGames(refresh = false) {
+  const group = getActiveGroup();
+  if (!group) return;
+
+  const playedOnly = document.getElementById("chkPlayedOnly").checked;
+  const resultsEl = document.getElementById("resultsContainer");
+  const btnCalc = document.getElementById("btnCalculate");
+  const btnRef = document.getElementById("btnRefresh");
+
+  btnCalc.disabled = true;
+  btnRef.disabled = true;
+  document.getElementById("btnRandom").disabled = true;
+  document.getElementById("winnerBanner").classList.add("hidden");
+  state.winnerAppId = null;
+
+  resultsEl.innerHTML = `<div class="empty-state">⏳ Consultando bibliotecas de Steam...</div>`;
+
+  try {
+    const data = await api(
+      `/api/groups/${group.id}/common-games?played_only=${playedOnly}&refresh=${refresh}`
+    );
+
+    state.commonGames = data.common_games || [];
+
+    // Mostrar advertencias si alguien tiene perfil privado
+    const warningsBox = document.getElementById("warningsBox");
+    if (data.warnings && data.warnings.length) {
+      warningsBox.innerHTML = `
+        <strong>Avisos sobre bibliotecas:</strong>
+        <ul>${data.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>
+      `;
+      warningsBox.classList.remove("hidden");
+    } else {
+      warningsBox.classList.add("hidden");
+    }
+
+    renderGames();
+    if (refresh) showToast("Bibliotecas actualizadas desde Steam");
+  } catch (err) {
+    resultsEl.innerHTML = `<div class="empty-state">❌ ${escapeHtml(err.message)}</div>`;
+    showToast(err.message, "err");
+  } finally {
+    btnCalc.disabled = false;
+    btnRef.disabled = false;
+  }
+}
+
+function getFilteredGames() {
+  const q = document.getElementById("inpSearchGame").value.trim().toLowerCase();
+  if (!q) return state.commonGames;
+  return state.commonGames.filter((g) => g.name.toLowerCase().includes(q));
+}
+
+function renderGames() {
+  const games = getFilteredGames();
+  const counter = document.getElementById("gamesCounter");
+  const resultsEl = document.getElementById("resultsContainer");
+
+  counter.textContent = `${games.length} juego${games.length === 1 ? "" : "s"}`;
+  counter.classList.remove("hidden");
+  document.getElementById("btnRandom").disabled = games.length === 0;
+
+  if (!games.length) {
+    resultsEl.innerHTML = `
+      <div class="empty-state">
+        No se encontraron juegos en común con estos filtros. Revisa que los perfiles tengan "Detalles de los juegos" en Público en Steam.
+      </div>
+    `;
+    return;
+  }
+
+  resultsEl.innerHTML = games
+    .map((g, i) => {
+      const isWinner = g.appid === state.winnerAppId;
+      const hoursHtml = Object.entries(g.hours_by_member || {})
+        .map(([name, h]) => `<span class="hour-chip">${escapeHtml(name)}: ${h}h</span>`)
+        .join("");
+
+      return `
+        <article class="game-card ${isWinner ? "winner" : ""}" id="game-${g.appid}">
+          <div class="game-rank">${isWinner ? "🏆" : i + 1}</div>
+          <img
+            class="game-thumb"
+            src="${escapeHtml(g.image_url)}"
+            alt="${escapeHtml(g.name)}"
+            loading="lazy"
+            onerror="this.style.visibility='hidden'"
+          />
+          <div class="game-info">
+            <div class="game-title">${escapeHtml(g.name)}</div>
+            <div class="game-meta">
+              ${g.players_who_played}/${g.total_players} ya lo jugaron · ${g.total_hours}h acumuladas
+            </div>
+            <div class="game-hours-breakdown">${hoursHtml}</div>
+          </div>
+          <div class="game-actions">
+            <a class="btn btn-secondary btn-sm" href="steam://run/${g.appid}" title="Abrir directamente en Steam">
+              ▶ Jugar
+            </a>
+            <a class="btn btn-ghost btn-sm" href="https://store.steampowered.com/app/${g.appid}" target="_blank" rel="noopener">
+              Tienda ↗
+            </a>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function pickRandomGame() {
+  const games = getFilteredGames();
+  if (!games.length) return;
+
+  const pick = games[Math.floor(Math.random() * games.length)];
+  state.winnerAppId = pick.appid;
+  renderGames();
+
+  const banner = document.getElementById("winnerBanner");
+  banner.innerHTML = `
+    <div>
+      <div class="muted" style="font-size:0.78rem;">🎲 El destino eligió por ustedes:</div>
+      <strong style="font-size:1.15rem; color: var(--accent);">${escapeHtml(pick.name)}</strong>
+    </div>
+    <a class="btn btn-accent btn-sm" href="steam://run/${pick.appid}">▶ Abrir en Steam</a>
+  `;
+  banner.classList.remove("hidden");
+
+  const card = document.getElementById(`game-${pick.appid}`);
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+// --- Eventos de la UI ---
+document.getElementById("linkSteamForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("inpMySteam").value.trim();
+  try {
+    const res = await api("/api/me/steam", {
+      method: "PATCH",
+      body: JSON.stringify({ steam_input: input }),
+    });
+    state.user.steam_id = res.steam_id;
+    document.getElementById("missingSteamCard").classList.add("hidden");
+    renderUserbar();
+    await loadGroups();
+    showToast("SteamID vinculado correctamente");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+
+document.getElementById("btnToggleCreateGroup").onclick = () => {
+  const form = document.getElementById("createGroupForm");
+  const isHidden = form.classList.contains("hidden");
+  closeGroupPanels();
+  if (isHidden) {
+    form.classList.remove("hidden");
+    document.getElementById("inpNewGroupName").focus();
+  }
+};
+
+document.getElementById("btnToggleJoinGroup").onclick = () => {
+  const form = document.getElementById("joinGroupForm");
+  const isHidden = form.classList.contains("hidden");
+  closeGroupPanels();
+  if (isHidden) {
+    form.classList.remove("hidden");
+    document.getElementById("inpJoinCode").focus();
+  }
+};
+
+document.getElementById("createGroupForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("inpNewGroupName");
+  try {
+    const created = await api("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({ name: inp.value }),
+    });
+    inp.value = "";
+    closeGroupPanels();
+    state.groups.push(created);
+    setActiveGroup(created.id);
+    renderGroups();
+    showToast(`Grupo "${created.name}" creado`);
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+
+document.getElementById("joinGroupForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("inpJoinCode");
+  try {
+    const joined = await api(`/api/groups/join/${encodeURIComponent(inp.value.trim())}`, {
+      method: "POST",
+    });
+    inp.value = "";
+    closeGroupPanels();
+    const idx = state.groups.findIndex((g) => g.id === joined.id);
+    if (idx === -1) state.groups.push(joined);
+    else state.groups[idx] = joined;
+    setActiveGroup(joined.id);
+    renderGroups();
+    showToast(`Te uniste a "${joined.name}"`);
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+
+document.getElementById("groupSelect").addEventListener("change", (e) => {
+  setActiveGroup(Number(e.target.value));
+  renderGroups();
+});
+
+document.getElementById("btnCopyInvite").onclick = async () => {
+  const group = getActiveGroup();
+  if (!group) return;
+  const link = `${window.location.origin}/?join=${group.invite_code}`;
+  try {
+    await navigator.clipboard.writeText(link);
+    showToast("Link de invitación copiado al portapapeles");
+  } catch {
+    showToast(`Código: ${group.invite_code}`);
+  }
+};
+
+document.getElementById("btnDeleteGroup").onclick = async () => {
+  const group = getActiveGroup();
+  if (!group) return;
+  if (!confirm(`¿Seguro que quieres eliminar el grupo "${group.name}"?`)) return;
+  try {
+    await api(`/api/groups/${group.id}`, { method: "DELETE" });
+    state.groups = state.groups.filter((g) => g.id !== group.id);
+    setActiveGroup(state.groups[0]?.id || null);
+    renderGroups();
+    showToast("Grupo eliminado");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+document.getElementById("addMemberForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const group = getActiveGroup();
+  if (!group) return;
+  const steamInp = document.getElementById("inpMemberSteam");
+  const nameInp = document.getElementById("inpMemberName");
+  const btn = document.getElementById("btnAddMember");
+
+  btn.disabled = true;
+  btn.textContent = "Buscando...";
+  try {
+    const updated = await api(`/api/groups/${group.id}/members`, {
+      method: "POST",
+      body: JSON.stringify({
+        steam_input: steamInp.value,
+        display_name: nameInp.value || null,
+      }),
+    });
+    const idx = state.groups.findIndex((g) => g.id === updated.id);
+    if (idx !== -1) state.groups[idx] = updated;
+    steamInp.value = "";
+    nameInp.value = "";
+    renderGroups();
+    showToast("Miembro agregado al grupo");
+  } catch (err) {
+    showToast(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Agregar";
+  }
+});
+
+// Tabs de agregar amigos
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.tab;
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-content").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.dataset.tabContent !== target);
+    });
+    if (target === "friends" && !state.friendsLoaded) {
+      loadSteamFriends();
+    }
+  });
+});
+
+document.getElementById("btnLoadFriends").onclick = loadSteamFriends;
+document.getElementById("inpFilterFriends").addEventListener("input", renderSteamFriends);
+
+document.getElementById("btnCalculate").onclick = () => calculateCommonGames(false);
+document.getElementById("btnRefresh").onclick = () => calculateCommonGames(true);
+document.getElementById("btnRandom").onclick = pickRandomGame;
+document.getElementById("inpSearchGame").addEventListener("input", renderGames);
+document.getElementById("chkPlayedOnly").addEventListener("change", () => {
+  if (state.commonGames.length) calculateCommonGames(false);
+});
+
+init();

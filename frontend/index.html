@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>¿Qué jugamos? — Selector de juegos para grupos</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="toastContainer" class="toast-container"></div>
+
+  <div class="container">
+    <!-- BARRA SUPERIOR -->
+    <nav class="topbar">
+      <div class="brand">
+        <span class="brand-logo">🎮</span>
+        <div>
+          <span class="brand-name">¿Qué jugamos?</span>
+          <span class="brand-tag">Steam × Discord</span>
+        </div>
+      </div>
+      <div id="userbar" class="userbar"></div>
+    </nav>
+
+    <!-- PANTALLA DE LOGIN -->
+    <section id="loginView" class="login-view hidden">
+      <div class="hero-card">
+        <div id="inviteBanner" class="invite-banner hidden"></div>
+        <h1>Termina con el <span>"¿qué jugamos hoy?"</span></h1>
+        <p class="hero-sub">
+          Arma un grupo con tus amigos, marca quién está en llamada y descubre al instante
+          qué juegos de Steam tienen todos en común.
+        </p>
+
+        <div class="feature-pills">
+          <span>⚡ Detección automática de Steam</span>
+          <span>🔗 Links de invitación para tu grupo</span>
+          <span>🎲 Ruleta de desempate</span>
+        </div>
+
+        <a href="/auth/discord/login" class="btn btn-discord btn-lg">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/>
+          </svg>
+          Entrar con Discord
+        </a>
+        <p class="muted small-note">
+          Usamos tu perfil de Discord y tu conexión de Steam para detectar tu biblioteca automáticamente.
+        </p>
+      </div>
+    </section>
+
+    <!-- APLICACIÓN PRINCIPAL -->
+    <main id="appView" class="hidden">
+      <!-- AVISO SI NO TIENE STEAM VINCULADO -->
+      <div id="missingSteamCard" class="card warning-card hidden">
+        <div class="card-header">
+          <h2>⚠️ Vincula tu perfil de Steam</h2>
+        </div>
+        <p class="muted">
+          Discord no reportó una cuenta de Steam conectada. Pega tu SteamID64 o la URL de tu perfil para poder calcular tus juegos.
+        </p>
+        <form id="linkSteamForm" class="row" style="margin-top: 12px;">
+          <input id="inpMySteam" type="text" placeholder="Ej: https://steamcommunity.com/id/tuusuario o 7656119..." required />
+          <button type="submit" class="btn btn-primary">Guardar SteamID</button>
+        </form>
+      </div>
+
+      <!-- PANEL DE GRUPOS -->
+      <section class="card">
+        <div class="card-header">
+          <h2>👥 Tus grupos</h2>
+          <div class="row">
+            <button id="btnToggleCreateGroup" class="btn btn-secondary btn-sm">+ Nuevo grupo</button>
+            <button id="btnToggleJoinGroup" class="btn btn-secondary btn-sm">Unirse con código</button>
+          </div>
+        </div>
+
+        <!-- Formulario crear grupo -->
+        <form id="createGroupForm" class="inline-panel hidden">
+          <input id="inpNewGroupName" type="text" placeholder="Nombre del grupo (ej: Los panas del viernes)" maxlength="80" required />
+          <button type="submit" class="btn btn-primary btn-sm">Crear</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="closeGroupPanels()">Cancelar</button>
+        </form>
+
+        <!-- Formulario unirse por código -->
+        <form id="joinGroupForm" class="inline-panel hidden">
+          <input id="inpJoinCode" type="text" placeholder="Código de invitación (ej: A1B2C3D4)" maxlength="16" required />
+          <button type="submit" class="btn btn-accent btn-sm">Unirme</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="closeGroupPanels()">Cancelar</button>
+        </form>
+
+        <div id="noGroupsState" class="empty-state hidden">
+          Todavía no perteneces a ningún grupo. Crea uno arriba o pídele un link de invitación a tus amigos.
+        </div>
+
+        <div id="groupToolbar" class="group-toolbar hidden">
+          <div class="group-selector-wrap">
+            <label for="groupSelect">Grupo activo</label>
+            <select id="groupSelect"></select>
+          </div>
+
+          <div class="invite-box">
+            <span class="invite-label">Código: <strong id="inviteCodeText"></strong></span>
+            <button id="btnCopyInvite" class="btn btn-secondary btn-sm" title="Copiar enlace de invitación">
+              📋 Copiar link
+            </button>
+            <button id="btnDeleteGroup" class="btn btn-danger btn-sm hidden" title="Eliminar grupo">
+              🗑️
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- GRID PRINCIPAL: MIEMBROS + JUEGOS -->
+      <div id="workspaceGrid" class="workspace-grid hidden">
+        <!-- COLUMNA IZQUIERDA: MIEMBROS -->
+        <section class="card">
+          <div class="card-header">
+            <h2>🎙️ Quién está en llamada</h2>
+            <span id="inCallCounter" class="pill">0 en llamada</span>
+          </div>
+
+          <div id="memberList" class="member-list"></div>
+
+          <hr class="divider" />
+
+          <div class="add-tabs">
+            <button class="tab-btn active" data-tab="manual">Agregar por Steam</button>
+            <button class="tab-btn" data-tab="friends">Mis amigos de Steam</button>
+          </div>
+
+          <!-- Tab manual -->
+          <form id="addMemberForm" class="tab-content" data-tab-content="manual">
+            <input id="inpMemberSteam" type="text" placeholder="SteamID64 o URL de perfil" required />
+            <div class="row" style="margin-top: 8px;">
+              <input id="inpMemberName" type="text" placeholder="Apodo (opcional)" />
+              <button type="submit" id="btnAddMember" class="btn btn-primary btn-sm">Agregar</button>
+            </div>
+          </form>
+
+          <!-- Tab amigos de Steam -->
+          <div id="steamFriendsPanel" class="tab-content hidden" data-tab-content="friends">
+            <div class="row" style="margin-bottom: 8px;">
+              <input id="inpFilterFriends" type="text" placeholder="Buscar amigo por nombre..." />
+              <button id="btnLoadFriends" class="btn btn-secondary btn-sm" type="button">Cargar lista</button>
+            </div>
+            <div id="steamFriendsList" class="steam-friends-list">
+              <div class="empty-mini">Haz clic en "Cargar lista" para ver tus amigos de Steam.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- COLUMNA DERECHA: JUEGOS EN COMÚN -->
+        <section class="card">
+          <div class="card-header">
+            <h2>🕹️ Juegos en común</h2>
+            <span id="gamesCounter" class="pill hidden">0 juegos</span>
+          </div>
+
+          <div class="actions-bar">
+            <button id="btnCalculate" class="btn btn-accent">Calcular intersección</button>
+            <button id="btnRefresh" class="btn btn-secondary" title="Ignora el caché de 6 horas y vuelve a consultar Steam">
+              🔄 Actualizar Steam
+            </button>
+            <button id="btnRandom" class="btn btn-primary" disabled>🎲 Elegir al azar</button>
+          </div>
+
+          <div class="filters-bar">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chkPlayedOnly" />
+              <span>Solo juegos que alguien ya probó</span>
+            </label>
+            <input id="inpSearchGame" type="text" class="search-games" placeholder="Filtrar juego..." />
+          </div>
+
+          <div id="warningsBox" class="warnings-box hidden"></div>
+          <div id="winnerBanner" class="winner-banner hidden"></div>
+
+          <div id="resultsContainer" class="results-list">
+            <div class="empty-state">
+              Marca al menos 2 personas en llamada y pulsa <strong>Calcular intersección</strong>.
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
