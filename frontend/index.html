@@ -179,13 +179,23 @@
           </div>
 
           <div class="filters-bar">
-            <label class="checkbox-label">
-              <input type="checkbox" id="chkPlayedOnly" />
-              <span>Solo juegos que alguien ya probó</span>
-            </label>
+            <div class="filter-checks">
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkPlayedOnly" />
+                <span>Solo jugados</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkFavoritesOnly" />
+                <span>★ Solo favoritos</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkShowHidden" />
+                <span>Ver ocultos <span id="hiddenCountLabel">(0)</span></span>
+              </label>
+            </div>
             <input id="inpSearchGame" type="text" class="search-games" placeholder="Filtrar juego..." />
           </div>
-
+          
           <div id="warningsBox" class="warnings-box hidden"></div>
           <div id="winnerBanner" class="winner-banner hidden"></div>
 

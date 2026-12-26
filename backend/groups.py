@@ -1,12 +1,12 @@
 import secrets
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from backend.auth import get_current_user
 from backend.database import get_db
-from backend.models import Group, GroupMember, User
+from backend.models import Group, GroupGamePreference, GroupMember, User
 from backend.steam import (
     get_owned_games,
     get_player_summaries,
@@ -28,6 +28,12 @@ class MemberAdd(BaseModel):
 
 class UpdateSteamRequest(BaseModel):
     steam_input: str
+
+
+class GamePreferenceUpdate(BaseModel):
+    game_key: str
+    is_favorite: bool | None = None
+    is_hidden: bool | None = None
 
 
 def _generate_invite_code(db: Session) -> str:
@@ -277,6 +283,7 @@ def delete_group(
     group = _get_accessible_group(db, group_id, user)
     if group.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Solo el creador puede eliminar el grupo")
+    db.execute(delete(GroupGamePreference).where(GroupGamePreference.group_id == group.id))
     db.delete(group)
     db.commit()
     return {"ok": True}
@@ -315,7 +322,6 @@ def join_group_by_code(
     if not group:
         raise HTTPException(status_code=404, detail="Código de invitación no válido")
 
-    # Al entrar por link o código, el usuario confirma que quiere unirse
     existing = next(
         (
             m
@@ -443,6 +449,58 @@ def remove_member(
     return {"ok": True}
 
 
+@router.put("/groups/{group_id}/game-preferences")
+def update_game_preference(
+    group_id: int,
+    payload: GamePreferenceUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    game_key = payload.game_key.strip()
+    if not game_key or len(game_key) > 64:
+        raise HTTPException(status_code=400, detail="Identificador de juego inválido")
+
+    pref = db.scalar(
+        select(GroupGamePreference)
+        .where(GroupGamePreference.group_id == group.id)
+        .where(GroupGamePreference.game_key == game_key)
+    )
+
+    is_fav = pref.is_favorite if pref else False
+    is_hid = pref.is_hidden if pref else False
+
+    if payload.is_favorite is not None:
+        is_fav = payload.is_favorite
+        if is_fav:
+            is_hid = False
+
+    if payload.is_hidden is not None:
+        is_hid = payload.is_hidden
+        if is_hid:
+            is_fav = False
+
+    if not is_fav and not is_hid:
+        if pref:
+            db.delete(pref)
+    else:
+        if pref:
+            pref.is_favorite = is_fav
+            pref.is_hidden = is_hid
+        else:
+            db.add(
+                GroupGamePreference(
+                    group_id=group.id,
+                    game_key=game_key,
+                    is_favorite=is_fav,
+                    is_hidden=is_hid,
+                )
+            )
+
+    db.commit()
+    return {"game_key": game_key, "is_favorite": is_fav, "is_hidden": is_hid}
+
+
 @router.get("/groups/{group_id}/common-games")
 async def get_common_games(
     group_id: int,
@@ -486,6 +544,12 @@ async def get_common_games(
             "warnings": warnings,
         }
 
+    # Cargar preferencias del grupo (favoritos y ocultos)
+    prefs = db.scalars(
+        select(GroupGamePreference).where(GroupGamePreference.group_id == group.id)
+    ).all()
+    pref_map = {p.game_key: p for p in prefs}
+
     common_ids = set(libraries[0][1].keys())
     for _, lib in libraries[1:]:
         common_ids &= set(lib.keys())
@@ -507,8 +571,12 @@ async def get_common_games(
         if played_only and players_who_played == 0:
             continue
 
+        game_key = f"steam:{appid}"
+        pref = pref_map.get(game_key)
+
         results.append(
             {
+                "game_key": game_key,
                 "appid": appid,
                 "name": name,
                 "total_hours": round(total_hours, 1),
@@ -516,10 +584,16 @@ async def get_common_games(
                 "total_players": len(libraries),
                 "hours_by_member": hours_by_member,
                 "image_url": f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+                "is_favorite": pref.is_favorite if pref else False,
+                "is_hidden": pref.is_hidden if pref else False,
             }
         )
 
-    results.sort(key=lambda g: (g["players_who_played"], g["total_hours"]), reverse=True)
+    # Primero favoritos, luego actividad del grupo, y ocultos al final
+    results.sort(
+        key=lambda g: (not g["is_hidden"], g["is_favorite"], g["players_who_played"], g["total_hours"]),
+        reverse=True,
+    )
 
     return {
         "common_games": results,

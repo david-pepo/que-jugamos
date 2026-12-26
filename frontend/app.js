@@ -4,7 +4,7 @@ const state = {
   invites: [],
   currentGroupId: Number(localStorage.getItem("active_group_id")) || null,
   commonGames: [],
-  winnerAppId: null,
+  winnerKey: null,
   steamFriends: [],
   friendsLoaded: false,
 };
@@ -66,7 +66,7 @@ function setActiveGroup(groupId) {
     localStorage.removeItem("active_group_id");
   }
   state.commonGames = [];
-  state.winnerAppId = null;
+  state.winnerKey = null;
   resetResultsView();
 }
 
@@ -445,17 +445,29 @@ window.addSteamFriend = async (steamId, name) => {
   }
 };
 
-// --- Cálculo de juegos en común ---
+// --- Juegos en común, Favoritos y Ocultos ---
 function resetResultsView() {
   document.getElementById("gamesCounter").classList.add("hidden");
   document.getElementById("warningsBox").classList.add("hidden");
   document.getElementById("winnerBanner").classList.add("hidden");
+  document.getElementById("hiddenCountLabel").textContent = "(0)";
   document.getElementById("btnRandom").disabled = true;
   document.getElementById("resultsContainer").innerHTML = `
     <div class="empty-state">
       Marca al menos 2 personas en llamada y pulsa <strong>Calcular intersección</strong>.
     </div>
   `;
+}
+
+function sortCommonGames() {
+  state.commonGames.sort((a, b) => {
+    if (a.is_hidden !== b.is_hidden) return a.is_hidden ? 1 : -1;
+    if (a.is_favorite !== b.is_favorite) return a.is_favorite ? -1 : 1;
+    if (b.players_who_played !== a.players_who_played) {
+      return b.players_who_played - a.players_who_played;
+    }
+    return b.total_hours - a.total_hours;
+  });
 }
 
 async function calculateCommonGames(refresh = false) {
@@ -471,7 +483,7 @@ async function calculateCommonGames(refresh = false) {
   btnRef.disabled = true;
   document.getElementById("btnRandom").disabled = true;
   document.getElementById("winnerBanner").classList.add("hidden");
-  state.winnerAppId = null;
+  state.winnerKey = null;
 
   resultsEl.innerHTML = `<div class="empty-state">⏳ Consultando bibliotecas de Steam...</div>`;
 
@@ -481,6 +493,7 @@ async function calculateCommonGames(refresh = false) {
     );
 
     state.commonGames = data.common_games || [];
+    sortCommonGames();
 
     const warningsBox = document.getElementById("warningsBox");
     if (data.warnings && data.warnings.length) {
@@ -504,25 +517,97 @@ async function calculateCommonGames(refresh = false) {
   }
 }
 
+window.toggleFavorite = async (gameKey) => {
+  const group = getActiveGroup();
+  const game = state.commonGames.find((g) => g.game_key === gameKey);
+  if (!group || !game) return;
+
+  const nextVal = !game.is_favorite;
+  try {
+    const res = await api(`/api/groups/${group.id}/game-preferences`, {
+      method: "PUT",
+      body: JSON.stringify({ game_key: gameKey, is_favorite: nextVal }),
+    });
+    game.is_favorite = res.is_favorite;
+    game.is_hidden = res.is_hidden;
+    sortCommonGames();
+    renderGames();
+    showToast(
+      res.is_favorite
+        ? `★ "${game.name}" agregado a favoritos`
+        : `"${game.name}" quitado de favoritos`
+    );
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+window.toggleHidden = async (gameKey) => {
+  const group = getActiveGroup();
+  const game = state.commonGames.find((g) => g.game_key === gameKey);
+  if (!group || !game) return;
+
+  const nextVal = !game.is_hidden;
+  try {
+    const res = await api(`/api/groups/${group.id}/game-preferences`, {
+      method: "PUT",
+      body: JSON.stringify({ game_key: gameKey, is_hidden: nextVal }),
+    });
+    game.is_favorite = res.is_favorite;
+    game.is_hidden = res.is_hidden;
+
+    if (res.is_hidden && state.winnerKey === gameKey) {
+      state.winnerKey = null;
+      document.getElementById("winnerBanner").classList.add("hidden");
+    }
+
+    sortCommonGames();
+    renderGames();
+    showToast(
+      res.is_hidden
+        ? `"${game.name}" ocultado en este grupo`
+        : `"${game.name}" restaurado a la lista`
+    );
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
 function getFilteredGames() {
   const q = document.getElementById("inpSearchGame").value.trim().toLowerCase();
-  if (!q) return state.commonGames;
-  return state.commonGames.filter((g) => g.name.toLowerCase().includes(q));
+  const favOnly = document.getElementById("chkFavoritesOnly").checked;
+  const showHidden = document.getElementById("chkShowHidden").checked;
+
+  return state.commonGames.filter((g) => {
+    if (showHidden) {
+      if (!g.is_hidden) return false;
+    } else {
+      if (g.is_hidden) return false;
+      if (favOnly && !g.is_favorite) return false;
+    }
+    if (q && !g.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
 }
 
 function renderGames() {
+  const hiddenCount = state.commonGames.filter((g) => g.is_hidden).length;
+  document.getElementById("hiddenCountLabel").textContent = `(${hiddenCount})`;
+
   const games = getFilteredGames();
+  const playableGames = games.filter((g) => !g.is_hidden);
+
   const counter = document.getElementById("gamesCounter");
   const resultsEl = document.getElementById("resultsContainer");
 
   counter.textContent = `${games.length} juego${games.length === 1 ? "" : "s"}`;
   counter.classList.remove("hidden");
-  document.getElementById("btnRandom").disabled = games.length === 0;
+  document.getElementById("btnRandom").disabled = playableGames.length === 0;
 
   if (!games.length) {
     resultsEl.innerHTML = `
       <div class="empty-state">
-        No se encontraron juegos en común con estos filtros. Revisa que los perfiles tengan "Detalles de los juegos" en Público en Steam.
+        No se encontraron juegos con estos filtros. Prueba desmarcar "Solo favoritos" o revisa la privacidad de Steam.
       </div>
     `;
     return;
@@ -530,13 +615,23 @@ function renderGames() {
 
   resultsEl.innerHTML = games
     .map((g, i) => {
-      const isWinner = g.appid === state.winnerAppId;
+      const isWinner = g.game_key === state.winnerKey;
+      const safeKey = escapeHtml(g.game_key).replace(/'/g, "\\'");
       const hoursHtml = Object.entries(g.hours_by_member || {})
         .map(([name, h]) => `<span class="hour-chip">${escapeHtml(name)}: ${h}h</span>`)
         .join("");
 
+      const cardClasses = [
+        "game-card",
+        isWinner ? "winner" : "",
+        g.is_favorite && !isWinner ? "is-favorite" : "",
+        g.is_hidden ? "is-hidden-game" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
       return `
-        <article class="game-card ${isWinner ? "winner" : ""}" id="game-${g.appid}">
+        <article class="${cardClasses}" id="game-${escapeHtml(g.game_key)}">
           <div class="game-rank">${isWinner ? "🏆" : i + 1}</div>
           <img
             class="game-thumb"
@@ -546,13 +641,29 @@ function renderGames() {
             onerror="this.style.visibility='hidden'"
           />
           <div class="game-info">
-            <div class="game-title">${escapeHtml(g.name)}</div>
+            <div class="game-title-row">
+              <span class="game-title">${escapeHtml(g.name)}</span>
+              ${g.is_favorite ? `<span class="badge-fav">★ Favorito</span>` : ""}
+              ${g.is_hidden ? `<span class="badge-hidden">Oculto</span>` : ""}
+            </div>
             <div class="game-meta">
               ${g.players_who_played}/${g.total_players} ya lo jugaron · ${g.total_hours}h acumuladas
             </div>
             <div class="game-hours-breakdown">${hoursHtml}</div>
           </div>
           <div class="game-actions">
+            <div class="pref-buttons">
+              <button
+                class="btn btn-icon ${g.is_favorite ? "btn-fav-active" : "btn-secondary"}"
+                title="${g.is_favorite ? "Quitar de favoritos" : "Marcar como favorito del grupo"}"
+                onclick="toggleFavorite('${safeKey}')"
+              >${g.is_favorite ? "★" : "☆"}</button>
+              <button
+                class="btn btn-icon ${g.is_hidden ? "btn-accent" : "btn-secondary"}"
+                title="${g.is_hidden ? "Restaurar juego" : "Ocultar en este grupo"}"
+                onclick="toggleHidden('${safeKey}')"
+              >${g.is_hidden ? "👁️" : "🚫"}</button>
+            </div>
             <a class="btn btn-secondary btn-sm" href="steam://run/${g.appid}" title="Abrir directamente en Steam">
               ▶ Jugar
             </a>
@@ -567,11 +678,11 @@ function renderGames() {
 }
 
 function pickRandomGame() {
-  const games = getFilteredGames();
+  const games = getFilteredGames().filter((g) => !g.is_hidden);
   if (!games.length) return;
 
   const pick = games[Math.floor(Math.random() * games.length)];
-  state.winnerAppId = pick.appid;
+  state.winnerKey = pick.game_key;
   renderGames();
 
   const banner = document.getElementById("winnerBanner");
@@ -584,7 +695,7 @@ function pickRandomGame() {
   `;
   banner.classList.remove("hidden");
 
-  const card = document.getElementById(`game-${pick.appid}`);
+  const card = document.getElementById(`game-${pick.game_key}`);
   if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
@@ -767,6 +878,19 @@ document.getElementById("btnCalculate").onclick = () => calculateCommonGames(fal
 document.getElementById("btnRefresh").onclick = () => calculateCommonGames(true);
 document.getElementById("btnRandom").onclick = pickRandomGame;
 document.getElementById("inpSearchGame").addEventListener("input", renderGames);
+document.getElementById("chkFavoritesOnly").addEventListener("change", (e) => {
+  if (e.target.checked) {
+    document.getElementById("chkShowHidden").checked = false;
+  }
+  renderGames();
+});
+
+document.getElementById("chkShowHidden").addEventListener("change", (e) => {
+  if (e.target.checked) {
+    document.getElementById("chkFavoritesOnly").checked = false;
+  }
+  renderGames();
+});
 document.getElementById("chkPlayedOnly").addEventListener("change", () => {
   if (state.commonGames.length) calculateCommonGames(false);
 });
