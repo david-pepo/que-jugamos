@@ -66,6 +66,15 @@
         </form>
       </div>
 
+      <!-- INVITACIONES PENDIENTES -->
+      <section id="invitesCard" class="card invites-card hidden">
+        <div class="card-header">
+          <h2>📩 Invitaciones pendientes</h2>
+          <span id="invitesCounter" class="pill">0</span>
+        </div>
+        <div id="invitesList" class="invites-list"></div>
+      </section>
+
       <!-- PANEL DE GRUPOS -->
       <section class="card">
         <div class="card-header">
@@ -108,6 +117,9 @@
             <button id="btnDeleteGroup" class="btn btn-danger btn-sm hidden" title="Eliminar grupo">
               🗑️
             </button>
+            <button id="btnLeaveGroup" class="btn btn-danger btn-sm hidden" title="Salir de este grupo">
+              Salir
+            </button>
           </div>
         </div>
       </section>
@@ -126,7 +138,7 @@
           <hr class="divider" />
 
           <div class="add-tabs">
-            <button class="tab-btn active" data-tab="manual">Agregar por Steam</button>
+            <button class="tab-btn active" data-tab="manual">Invitar por Steam</button>
             <button class="tab-btn" data-tab="friends">Mis amigos de Steam</button>
           </div>
 
@@ -135,7 +147,7 @@
             <input id="inpMemberSteam" type="text" placeholder="SteamID64 o URL de perfil" required />
             <div class="row" style="margin-top: 8px;">
               <input id="inpMemberName" type="text" placeholder="Apodo (opcional)" />
-              <button type="submit" id="btnAddMember" class="btn btn-primary btn-sm">Agregar</button>
+              <button type="submit" id="btnAddMember" class="btn btn-primary btn-sm">Invitar</button>
             </div>
           </form>
 

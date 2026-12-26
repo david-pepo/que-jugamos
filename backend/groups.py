@@ -38,8 +38,29 @@ def _generate_invite_code(db: Session) -> str:
             return code
 
 
+def _claim_pending_invites(db: Session, user: User) -> None:
+    """Vincula automáticamente invitaciones hechas por SteamID antes de que el usuario iniciara sesión."""
+    if not user.steam_id:
+        return
+    unlinked = db.scalars(
+        select(GroupMember)
+        .where(GroupMember.steam_id == user.steam_id)
+        .where(GroupMember.user_id.is_(None))
+    ).all()
+    if unlinked:
+        for m in unlinked:
+            m.user_id = user.id
+            m.display_name = user.username
+            if user.avatar_url:
+                m.avatar_url = user.avatar_url
+        db.commit()
+
+
 def _serialize_group(group: Group) -> dict:
-    members = sorted(group.members, key=lambda m: m.id)
+    members = sorted(
+        group.members,
+        key=lambda m: (0 if m.status == "accepted" else 1, m.id),
+    )
     return {
         "id": group.id,
         "name": group.name,
@@ -53,6 +74,7 @@ def _serialize_group(group: Group) -> dict:
                 "steam_id": m.steam_id,
                 "avatar_url": m.avatar_url,
                 "in_call": m.in_call,
+                "status": m.status,
             }
             for m in members
         ],
@@ -63,7 +85,9 @@ def _get_accessible_group(db: Session, group_id: int, user: User) -> Group:
     group = db.get(Group, group_id)
     if not group:
         raise HTTPException(status_code=404, detail="Grupo no encontrado")
-    is_member = group.owner_id == user.id or any(m.user_id == user.id for m in group.members)
+    is_member = group.owner_id == user.id or any(
+        m.user_id == user.id and m.status == "accepted" for m in group.members
+    )
     if not is_member:
         raise HTTPException(status_code=403, detail="No perteneces a este grupo")
     return group
@@ -78,12 +102,12 @@ async def update_my_steam(
     steam_id = await resolve_steam_id(payload.steam_input)
     user.steam_id = steam_id
 
-    # Actualiza también los registros de grupo donde ya participes
     memberships = db.scalars(select(GroupMember).where(GroupMember.user_id == user.id)).all()
     for m in memberships:
         m.steam_id = steam_id
 
     db.commit()
+    _claim_pending_invites(db, user)
     return {"ok": True, "steam_id": steam_id}
 
 
@@ -98,12 +122,107 @@ async def list_my_steam_friends(user: User = Depends(get_current_user)):
     return {"friends": friends}
 
 
+@router.get("/invites")
+def list_pending_invites(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _claim_pending_invites(db, user)
+
+    conditions = [GroupMember.user_id == user.id]
+    if user.steam_id:
+        conditions.append(GroupMember.steam_id == user.steam_id)
+
+    pending = db.scalars(
+        select(GroupMember)
+        .where(or_(*conditions))
+        .where(GroupMember.status == "pending")
+        .order_by(GroupMember.id.desc())
+    ).all()
+
+    invites = []
+    for m in pending:
+        group = db.get(Group, m.group_id)
+        if not group:
+            continue
+        owner = db.get(User, group.owner_id)
+        accepted_count = sum(1 for gm in group.members if gm.status == "accepted")
+        invites.append(
+            {
+                "member_id": m.id,
+                "group_id": group.id,
+                "group_name": group.name,
+                "owner_name": owner.username if owner else "Un amigo",
+                "member_count": accepted_count,
+            }
+        )
+    return {"invites": invites}
+
+
+@router.post("/invites/{member_id}/accept")
+def accept_invite(
+    member_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    member = db.get(GroupMember, member_id)
+    if not member or member.status != "pending":
+        raise HTTPException(status_code=404, detail="Invitación no encontrada")
+
+    is_target = member.user_id == user.id or (
+        user.steam_id is not None and member.steam_id == user.steam_id
+    )
+    if not is_target:
+        raise HTTPException(status_code=403, detail="Esta invitación no es para ti")
+
+    member.user_id = user.id
+    member.display_name = user.username
+    if user.avatar_url:
+        member.avatar_url = user.avatar_url
+    if user.steam_id:
+        member.steam_id = user.steam_id
+    member.status = "accepted"
+    member.in_call = True
+
+    db.commit()
+    group = db.get(Group, member.group_id)
+    db.refresh(group)
+    return _serialize_group(group)
+
+
+@router.post("/invites/{member_id}/reject")
+def reject_invite(
+    member_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    member = db.get(GroupMember, member_id)
+    if not member or member.status != "pending":
+        raise HTTPException(status_code=404, detail="Invitación no encontrada")
+
+    is_target = member.user_id == user.id or (
+        user.steam_id is not None and member.steam_id == user.steam_id
+    )
+    if not is_target:
+        raise HTTPException(status_code=403, detail="Esta invitación no es para ti")
+
+    db.delete(member)
+    db.commit()
+    return {"ok": True}
+
+
 @router.get("/groups")
 def list_groups(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    member_group_ids = select(GroupMember.group_id).where(GroupMember.user_id == user.id)
+    _claim_pending_invites(db, user)
+
+    member_group_ids = (
+        select(GroupMember.group_id)
+        .where(GroupMember.user_id == user.id)
+        .where(GroupMember.status == "accepted")
+    )
     groups = (
         db.scalars(
             select(Group)
@@ -141,6 +260,7 @@ def create_group(
         steam_id=user.steam_id,
         avatar_url=user.avatar_url,
         in_call=True,
+        status="accepted",
     )
     db.add(creator_member)
     db.commit()
@@ -162,6 +282,28 @@ def delete_group(
     return {"ok": True}
 
 
+@router.post("/groups/{group_id}/leave")
+def leave_group(
+    group_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    if group.owner_id == user.id:
+        raise HTTPException(
+            status_code=400,
+            detail="Eres el creador de este grupo. Si quieres cerrarlo, usa el botón de eliminar.",
+        )
+
+    member = next((m for m in group.members if m.user_id == user.id), None)
+    if not member:
+        raise HTTPException(status_code=404, detail="No eres miembro de este grupo")
+
+    db.delete(member)
+    db.commit()
+    return {"ok": True}
+
+
 @router.post("/groups/join/{invite_code}")
 def join_group_by_code(
     invite_code: str,
@@ -173,7 +315,7 @@ def join_group_by_code(
     if not group:
         raise HTTPException(status_code=404, detail="Código de invitación no válido")
 
-    # Si ya estaba en el grupo (o fue agregado manualmente por su SteamID), solo lo vincula
+    # Al entrar por link o código, el usuario confirma que quiere unirse
     existing = next(
         (
             m
@@ -189,6 +331,8 @@ def join_group_by_code(
             existing.avatar_url = user.avatar_url
         if user.steam_id:
             existing.steam_id = user.steam_id
+        existing.status = "accepted"
+        existing.in_call = True
         db.commit()
         db.refresh(group)
         return _serialize_group(group)
@@ -200,6 +344,7 @@ def join_group_by_code(
         steam_id=user.steam_id,
         avatar_url=user.avatar_url,
         in_call=True,
+        status="accepted",
     )
     db.add(new_member)
     db.commit()
@@ -217,21 +362,39 @@ async def add_member(
     group = _get_accessible_group(db, group_id, user)
     steam_id = await resolve_steam_id(payload.steam_input)
 
-    if any(m.steam_id == steam_id for m in group.members):
+    existing = next((m for m in group.members if m.steam_id == steam_id), None)
+    if existing:
+        if existing.status == "pending":
+            raise HTTPException(
+                status_code=400,
+                detail="Ese usuario ya tiene una invitación pendiente en este grupo",
+            )
         raise HTTPException(status_code=400, detail="Ese usuario de Steam ya está en el grupo")
 
     summaries = await get_player_summaries([steam_id])
     info = summaries.get(steam_id, {})
 
-    display_name = (payload.display_name or "").strip() or info.get("name") or steam_id
-    avatar_url = info.get("avatar_url")
+    existing_user = db.scalar(select(User).where(User.steam_id == steam_id))
+    display_name = (
+        (payload.display_name or "").strip()
+        or (existing_user.username if existing_user else None)
+        or info.get("name")
+        or steam_id
+    )
+    avatar_url = (
+        existing_user.avatar_url
+        if existing_user and existing_user.avatar_url
+        else info.get("avatar_url")
+    )
 
     member = GroupMember(
         group_id=group.id,
+        user_id=existing_user.id if existing_user else None,
         display_name=display_name,
         steam_id=steam_id,
         avatar_url=avatar_url,
-        in_call=True,
+        in_call=False,
+        status="pending",
     )
     db.add(member)
     db.commit()
@@ -250,6 +413,11 @@ def toggle_member_in_call(
     member = next((m for m in group.members if m.id == member_id), None)
     if not member:
         raise HTTPException(status_code=404, detail="Miembro no encontrado")
+    if member.status != "accepted":
+        raise HTTPException(
+            status_code=400,
+            detail="Este usuario todavía no acepta la invitación al grupo",
+        )
 
     member.in_call = not member.in_call
     db.commit()
@@ -267,6 +435,8 @@ def remove_member(
     member = next((m for m in group.members if m.id == member_id), None)
     if not member:
         raise HTTPException(status_code=404, detail="Miembro no encontrado")
+    if member.user_id == group.owner_id:
+        raise HTTPException(status_code=400, detail="No se puede quitar al creador del grupo")
 
     db.delete(member)
     db.commit()
@@ -282,12 +452,14 @@ async def get_common_games(
     db: Session = Depends(get_db),
 ):
     group = _get_accessible_group(db, group_id, user)
-    in_call_members = [m for m in group.members if m.in_call]
+    in_call_members = [
+        m for m in group.members if m.status == "accepted" and m.in_call
+    ]
 
     if len(in_call_members) < 2:
         raise HTTPException(
             status_code=400,
-            detail="Marca al menos 2 personas 'en llamada' para calcular juegos en común.",
+            detail="Marca al menos 2 miembros aceptados 'en llamada' para calcular juegos en común.",
         )
 
     warnings: list[str] = []
@@ -314,7 +486,6 @@ async def get_common_games(
             "warnings": warnings,
         }
 
-    # Intersección de AppIDs entre todos los jugadores con biblioteca pública
     common_ids = set(libraries[0][1].keys())
     for _, lib in libraries[1:]:
         common_ids &= set(lib.keys())
@@ -348,7 +519,6 @@ async def get_common_games(
             }
         )
 
-    # Prioriza juegos que más personas ya probaron y luego por horas totales
     results.sort(key=lambda g: (g["players_who_played"], g["total_hours"]), reverse=True)
 
     return {

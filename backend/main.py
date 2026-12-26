@@ -16,6 +16,19 @@ load_dotenv()
 
 Base.metadata.create_all(bind=engine)
 
+
+def run_migrations():
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE group_members "
+                "ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'accepted'"
+            )
+        )
+
+
+run_migrations()
+
 app = FastAPI(title="¿Qué jugamos?")
 
 app.add_middleware(

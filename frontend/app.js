@@ -1,6 +1,7 @@
 const state = {
   user: null,
   groups: [],
+  invites: [],
   currentGroupId: Number(localStorage.getItem("active_group_id")) || null,
   commonGames: [],
   winnerAppId: null,
@@ -69,7 +70,7 @@ function setActiveGroup(groupId) {
   resetResultsView();
 }
 
-// --- Inicialización y manejo de links de invitación ---
+// --- Inicialización y links de invitación ---
 async function init() {
   const params = new URLSearchParams(window.location.search);
   const joinFromUrl = params.get("join");
@@ -86,7 +87,6 @@ async function init() {
     state.user = auth.user;
     renderUserbar();
 
-    // Si venía con un link de invitación, unirlo automáticamente tras iniciar sesión
     const pendingCode = sessionStorage.getItem("pending_join_code");
     if (pendingCode) {
       sessionStorage.removeItem("pending_join_code");
@@ -109,7 +109,7 @@ async function init() {
       document.getElementById("missingSteamCard").classList.remove("hidden");
     }
 
-    await loadGroups();
+    await Promise.all([loadInvites(), loadGroups()]);
   } catch (err) {
     showToast(`Error conectando con el servidor: ${err.message}`, "err");
   }
@@ -148,6 +148,75 @@ function renderUserbar() {
   };
 }
 
+// --- Invitaciones pendientes ---
+async function loadInvites() {
+  const data = await api("/api/invites");
+  state.invites = data.invites || [];
+  renderInvites();
+}
+
+function renderInvites() {
+  const card = document.getElementById("invitesCard");
+  const list = document.getElementById("invitesList");
+  const counter = document.getElementById("invitesCounter");
+
+  if (!state.invites.length) {
+    card.classList.add("hidden");
+    return;
+  }
+
+  card.classList.remove("hidden");
+  counter.textContent = `${state.invites.length}`;
+
+  list.innerHTML = state.invites
+    .map(
+      (inv) => `
+      <div class="invite-row">
+        <div>
+          <strong>${escapeHtml(inv.group_name)}</strong>
+          <div class="muted" style="font-size:0.82rem;">
+            Te invitó ${escapeHtml(inv.owner_name)} · ${inv.member_count} miembro${inv.member_count === 1 ? "" : "s"}
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn btn-accent btn-sm" onclick="acceptInvite(${inv.member_id})">✓ Aceptar</button>
+          <button class="btn btn-danger btn-sm" onclick="rejectInvite(${inv.member_id})">✕ Rechazar</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+window.acceptInvite = async (memberId) => {
+  try {
+    const group = await api(`/api/invites/${memberId}/accept`, { method: "POST" });
+    state.invites = state.invites.filter((i) => i.member_id !== memberId);
+    renderInvites();
+
+    const idx = state.groups.findIndex((g) => g.id === group.id);
+    if (idx === -1) state.groups.push(group);
+    else state.groups[idx] = group;
+
+    setActiveGroup(group.id);
+    renderGroups();
+    showToast(`Te uniste a "${group.name}"`);
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+window.rejectInvite = async (memberId) => {
+  try {
+    await api(`/api/invites/${memberId}/reject`, { method: "POST" });
+    state.invites = state.invites.filter((i) => i.member_id !== memberId);
+    renderInvites();
+    showToast("Invitación rechazada");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
 // --- Grupos ---
 async function loadGroups() {
   const data = await api("/api/groups");
@@ -185,17 +254,18 @@ function renderGroups() {
 
   const select = document.getElementById("groupSelect");
   select.innerHTML = state.groups
-    .map(
-      (g) =>
-        `<option value="${g.id}" ${g.id === state.currentGroupId ? "selected" : ""}>${escapeHtml(g.name)} (${g.members.length})</option>`
-    )
+    .map((g) => {
+      const acceptedCount = g.members.filter((m) => m.status === "accepted").length;
+      return `<option value="${g.id}" ${g.id === state.currentGroupId ? "selected" : ""}>${escapeHtml(g.name)} (${acceptedCount})</option>`;
+    })
     .join("");
 
   const active = getActiveGroup();
   document.getElementById("inviteCodeText").textContent = active.invite_code;
 
-  const delBtn = document.getElementById("btnDeleteGroup");
-  delBtn.classList.toggle("hidden", active.owner_id !== state.user.id);
+  const isOwner = active.owner_id === state.user.id;
+  document.getElementById("btnDeleteGroup").classList.toggle("hidden", !isOwner);
+  document.getElementById("btnLeaveGroup").classList.toggle("hidden", isOwner);
 
   renderMembers();
   if (state.friendsLoaded) renderSteamFriends();
@@ -206,7 +276,10 @@ function renderMembers() {
   const group = getActiveGroup();
   if (!group) return;
 
-  const inCallCount = group.members.filter((m) => m.in_call).length;
+  const accepted = group.members.filter((m) => m.status === "accepted");
+  const pending = group.members.filter((m) => m.status === "pending");
+
+  const inCallCount = accepted.filter((m) => m.in_call).length;
   document.getElementById("inCallCounter").textContent = `${inCallCount} en llamada`;
 
   const list = document.getElementById("memberList");
@@ -215,27 +288,57 @@ function renderMembers() {
     return;
   }
 
-  list.innerHTML = group.members
-    .map(
-      (m) => `
-      <div class="member-item ${m.in_call ? "is-in-call" : ""}">
-        ${avatarHtml(m.avatar_url, m.display_name)}
-        <div class="member-info">
-          <div class="member-name">
-            <span>${escapeHtml(m.display_name)}</span>
-            ${m.in_call ? `<span class="badge-call">En llamada</span>` : ""}
+  const acceptedHtml = accepted
+    .map((m) => {
+      const isGroupOwner = m.user_id === group.owner_id;
+      return `
+        <div class="member-item ${m.in_call ? "is-in-call" : ""}">
+          ${avatarHtml(m.avatar_url, m.display_name)}
+          <div class="member-info">
+            <div class="member-name">
+              <span>${escapeHtml(m.display_name)}</span>
+              ${m.in_call ? `<span class="badge-call">En llamada</span>` : ""}
+            </div>
+            <div class="member-sub">${m.steam_id ? `SteamID: ${escapeHtml(m.steam_id)}` : "Sin SteamID"}</div>
           </div>
-          <div class="member-sub">${m.steam_id ? `SteamID: ${escapeHtml(m.steam_id)}` : "Sin SteamID"}</div>
+          <label class="toggle" title="Marcar en llamada">
+            <input type="checkbox" ${m.in_call ? "checked" : ""} onchange="toggleMember(${m.id})" />
+            <span class="slider"></span>
+          </label>
+          ${
+            isGroupOwner
+              ? ""
+              : `<button class="btn btn-ghost btn-sm" title="Quitar del grupo" onclick="removeMember(${m.id})">✕</button>`
+          }
         </div>
-        <label class="toggle" title="Marcar en llamada">
-          <input type="checkbox" ${m.in_call ? "checked" : ""} onchange="toggleMember(${m.id})" />
-          <span class="slider"></span>
-        </label>
-        <button class="btn btn-ghost btn-sm" title="Quitar del grupo" onclick="removeMember(${m.id})">✕</button>
-      </div>
-    `
-    )
+      `;
+    })
     .join("");
+
+  const pendingHtml = pending.length
+    ? `
+      <div class="pending-section-title">Esperando confirmación (${pending.length})</div>
+      ${pending
+        .map(
+          (m) => `
+          <div class="member-item is-pending">
+            ${avatarHtml(m.avatar_url, m.display_name)}
+            <div class="member-info">
+              <div class="member-name">
+                <span>${escapeHtml(m.display_name)}</span>
+                <span class="badge-pending">Pendiente</span>
+              </div>
+              <div class="member-sub">Debe iniciar sesión y aceptar para participar</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" title="Cancelar invitación" onclick="removeMember(${m.id})">✕</button>
+          </div>
+        `
+        )
+        .join("")}
+    `
+    : "";
+
+  list.innerHTML = acceptedHtml + pendingHtml;
 }
 
 window.toggleMember = async (memberId) => {
@@ -261,7 +364,7 @@ window.removeMember = async (memberId) => {
     await api(`/api/groups/${group.id}/members/${memberId}`, { method: "DELETE" });
     group.members = group.members.filter((m) => m.id !== memberId);
     renderGroups();
-    showToast("Miembro eliminado del grupo");
+    showToast("Miembro o invitación eliminada");
   } catch (err) {
     showToast(err.message, "err");
   }
@@ -294,7 +397,9 @@ function renderSteamFriends() {
   const group = getActiveGroup();
   const query = document.getElementById("inpFilterFriends").value.trim().toLowerCase();
 
-  const existingIds = new Set((group?.members || []).map((m) => m.steam_id).filter(Boolean));
+  const memberBySteam = new Map(
+    (group?.members || []).filter((m) => m.steam_id).map((m) => [m.steam_id, m])
+  );
   const filtered = state.steamFriends.filter((f) => f.name.toLowerCase().includes(query));
 
   if (!filtered.length) {
@@ -304,16 +409,19 @@ function renderSteamFriends() {
 
   container.innerHTML = filtered
     .map((f) => {
-      const alreadyIn = existingIds.has(f.steam_id);
+      const existing = memberBySteam.get(f.steam_id);
+      let actionHtml = `<button class="btn btn-secondary btn-sm" onclick="addSteamFriend('${escapeHtml(f.steam_id)}', '${escapeHtml(f.name).replace(/'/g, "\\'")}')">+ Invitar</button>`;
+      if (existing?.status === "accepted") {
+        actionHtml = `<span class="muted" style="font-size:0.75rem;">En el grupo</span>`;
+      } else if (existing?.status === "pending") {
+        actionHtml = `<span class="badge-pending">Invitado</span>`;
+      }
+
       return `
         <div class="friend-row">
           ${avatarHtml(f.avatar_url, f.name)}
           <span class="friend-row-name">${escapeHtml(f.name)}</span>
-          ${
-            alreadyIn
-              ? `<span class="muted" style="font-size:0.75rem;">En el grupo</span>`
-              : `<button class="btn btn-secondary btn-sm" onclick="addSteamFriend('${escapeHtml(f.steam_id)}', '${escapeHtml(f.name).replace(/'/g, "\\'")}')">+ Agregar</button>`
-          }
+          ${actionHtml}
         </div>
       `;
     })
@@ -331,7 +439,7 @@ window.addSteamFriend = async (steamId, name) => {
     const idx = state.groups.findIndex((g) => g.id === updated.id);
     if (idx !== -1) state.groups[idx] = updated;
     renderGroups();
-    showToast(`${name} agregado al grupo`);
+    showToast(`Invitación enviada a ${name}. Aparecerá activo cuando la acepte.`);
   } catch (err) {
     showToast(err.message, "err");
   }
@@ -374,7 +482,6 @@ async function calculateCommonGames(refresh = false) {
 
     state.commonGames = data.common_games || [];
 
-    // Mostrar advertencias si alguien tiene perfil privado
     const warningsBox = document.getElementById("warningsBox");
     if (data.warnings && data.warnings.length) {
       warningsBox.innerHTML = `
@@ -493,7 +600,7 @@ document.getElementById("linkSteamForm").addEventListener("submit", async (e) =>
     state.user.steam_id = res.steam_id;
     document.getElementById("missingSteamCard").classList.add("hidden");
     renderUserbar();
-    await loadGroups();
+    await Promise.all([loadInvites(), loadGroups()]);
     showToast("SteamID vinculado correctamente");
   } catch (err) {
     showToast(err.message, "err");
@@ -552,6 +659,7 @@ document.getElementById("joinGroupForm").addEventListener("submit", async (e) =>
     if (idx === -1) state.groups.push(joined);
     else state.groups[idx] = joined;
     setActiveGroup(joined.id);
+    await loadInvites();
     renderGroups();
     showToast(`Te uniste a "${joined.name}"`);
   } catch (err) {
@@ -591,6 +699,21 @@ document.getElementById("btnDeleteGroup").onclick = async () => {
   }
 };
 
+document.getElementById("btnLeaveGroup").onclick = async () => {
+  const group = getActiveGroup();
+  if (!group) return;
+  if (!confirm(`¿Seguro que quieres salir del grupo "${group.name}"?`)) return;
+  try {
+    await api(`/api/groups/${group.id}/leave`, { method: "POST" });
+    state.groups = state.groups.filter((g) => g.id !== group.id);
+    setActiveGroup(state.groups[0]?.id || null);
+    renderGroups();
+    showToast("Saliste del grupo");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
 document.getElementById("addMemberForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const group = getActiveGroup();
@@ -600,7 +723,7 @@ document.getElementById("addMemberForm").addEventListener("submit", async (e) =>
   const btn = document.getElementById("btnAddMember");
 
   btn.disabled = true;
-  btn.textContent = "Buscando...";
+  btn.textContent = "Invitando...";
   try {
     const updated = await api(`/api/groups/${group.id}/members`, {
       method: "POST",
@@ -614,16 +737,16 @@ document.getElementById("addMemberForm").addEventListener("submit", async (e) =>
     steamInp.value = "";
     nameInp.value = "";
     renderGroups();
-    showToast("Miembro agregado al grupo");
+    showToast("Invitación enviada. Aparecerá activo cuando la acepte.");
   } catch (err) {
     showToast(err.message, "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Agregar";
+    btn.textContent = "Invitar";
   }
 });
 
-// Tabs de agregar amigos
+// Tabs de invitar amigos
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.dataset.tab;

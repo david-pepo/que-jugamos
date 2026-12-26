@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database import Base
@@ -47,7 +47,7 @@ class GroupMember(Base):
     steam_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(String(300), nullable=True)
     in_call: Mapped[bool] = mapped_column(Boolean, default=True)
-
+    status = Column(String(20), nullable=False, default="accepted")
     group: Mapped["Group"] = relationship("Group", back_populates="members")
 
 
