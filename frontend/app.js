@@ -2,8 +2,10 @@ const state = {
   user: null,
   groups: [],
   invites: [],
+  customGames: [],
   currentGroupId: Number(localStorage.getItem("active_group_id")) || null,
   commonGames: [],
+  hasCalculated: false,
   winnerKey: null,
   steamFriends: [],
   friendsLoaded: false,
@@ -18,6 +20,10 @@ function escapeHtml(str) {
     '"': "&quot;",
     "'": "&#39;",
   }[ch]));
+}
+
+function isSafeHttpUrl(url) {
+  return typeof url === "string" && /^https?:\/\//i.test(url.trim());
 }
 
 function showToast(message, type = "ok") {
@@ -66,6 +72,8 @@ function setActiveGroup(groupId) {
     localStorage.removeItem("active_group_id");
   }
   state.commonGames = [];
+  state.customGames = [];
+  state.hasCalculated = false;
   state.winnerKey = null;
   resetResultsView();
 }
@@ -200,6 +208,7 @@ window.acceptInvite = async (memberId) => {
 
     setActiveGroup(group.id);
     renderGroups();
+    await loadCustomGames();
     showToast(`Te uniste a "${group.name}"`);
   } catch (err) {
     showToast(err.message, "err");
@@ -229,6 +238,9 @@ async function loadGroups() {
   }
 
   renderGroups();
+  if (state.currentGroupId) {
+    await loadCustomGames();
+  }
 }
 
 function closeGroupPanels() {
@@ -240,17 +252,20 @@ function renderGroups() {
   const noGroups = document.getElementById("noGroupsState");
   const toolbar = document.getElementById("groupToolbar");
   const grid = document.getElementById("workspaceGrid");
+  const customCard = document.getElementById("customGamesCard");
 
   if (!state.groups.length) {
     noGroups.classList.remove("hidden");
     toolbar.classList.add("hidden");
     grid.classList.add("hidden");
+    customCard.classList.add("hidden");
     return;
   }
 
   noGroups.classList.add("hidden");
   toolbar.classList.remove("hidden");
   grid.classList.remove("hidden");
+  customCard.classList.remove("hidden");
 
   const select = document.getElementById("groupSelect");
   select.innerHTML = state.groups
@@ -364,7 +379,132 @@ window.removeMember = async (memberId) => {
     await api(`/api/groups/${group.id}/members/${memberId}`, { method: "DELETE" });
     group.members = group.members.filter((m) => m.id !== memberId);
     renderGroups();
+    await loadCustomGames();
     showToast("Miembro o invitación eliminada");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+// --- Juegos Web y Otras Plataformas ---
+async function loadCustomGames() {
+  const group = getActiveGroup();
+  if (!group) return;
+  try {
+    const data = await api(`/api/groups/${group.id}/custom-games`);
+    state.customGames = data.custom_games || [];
+    renderCustomGames();
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+}
+
+function updateCustomFormFields() {
+  const type = document.getElementById("selCustomType").value;
+  const platInp = document.getElementById("inpCustomPlatform");
+  const urlInp = document.getElementById("inpCustomUrl");
+
+  if (type === "web") {
+    platInp.classList.add("hidden");
+    urlInp.required = true;
+    urlInp.placeholder = "Enlace del juego (ej. https://garticphone.com)";
+  } else {
+    platInp.classList.remove("hidden");
+    urlInp.required = false;
+    urlInp.placeholder = "Enlace opcional (web oficial o invitación)";
+  }
+}
+
+function renderCustomGames() {
+  const list = document.getElementById("customGamesList");
+  const counter = document.getElementById("customGamesCounter");
+  counter.textContent = `${state.customGames.length}`;
+
+  if (!state.customGames.length) {
+    list.innerHTML = `
+      <div class="empty-mini" style="grid-column: 1 / -1;">
+        Todavía no agregaron juegos web ni de otras plataformas en este grupo. Pulsa <strong>+ Agregar juego</strong> para sumar Gartic Phone, Valorant, Rocket League, etc.
+      </div>
+    `;
+    return;
+  }
+
+  list.innerHTML = state.customGames
+    .map((cg) => {
+      const isWeb = cg.game_type === "web";
+      const badge = isWeb
+        ? `<span class="badge-web">🌐 Web</span>`
+        : `<span class="badge-platform">🕹️ ${escapeHtml(cg.platform)}</span>`;
+
+      const subtitle = isWeb
+        ? `<div class="muted" style="font-size:0.8rem;">Disponible para todos en llamada</div>`
+        : `<div class="muted" style="font-size:0.8rem;">${
+            cg.owner_names.length
+              ? `Lo tienen (${cg.owner_names.length}): ${escapeHtml(cg.owner_names.join(", "))}`
+              : "Nadie lo ha marcado todavía"
+          }</div>`;
+
+      const linkBtn = isSafeHttpUrl(cg.url)
+        ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(cg.url)}" target="_blank" rel="noopener">Abrir ↗</a>`
+        : "";
+
+      const ownBtn = isWeb
+        ? ""
+        : `<button class="btn btn-sm ${cg.i_own ? "btn-accent" : "btn-secondary"}" onclick="toggleCustomGameOwn(${cg.id})">
+            ${cg.i_own ? "✓ Lo tengo" : "+ Lo tengo"}
+          </button>`;
+
+      return `
+        <div class="custom-game-item">
+          <div class="custom-game-top">
+            <div>
+              <div style="margin-bottom:4px;">${badge}</div>
+              <strong>${escapeHtml(cg.name)}</strong>
+              ${subtitle}
+            </div>
+            <button class="btn btn-ghost btn-sm" title="Eliminar juego del grupo" onclick="deleteCustomGame(${cg.id})">✕</button>
+          </div>
+          <div class="custom-game-footer">
+            ${ownBtn}
+            ${linkBtn}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+window.toggleCustomGameOwn = async (gameId) => {
+  const group = getActiveGroup();
+  if (!group) return;
+  try {
+    const data = await api(`/api/groups/${group.id}/custom-games/${gameId}/toggle-own`, {
+      method: "POST",
+    });
+    state.customGames = data.custom_games || [];
+    renderCustomGames();
+    if (state.hasCalculated) {
+      await calculateCommonGames(false);
+    }
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+};
+
+window.deleteCustomGame = async (gameId) => {
+  const group = getActiveGroup();
+  if (!group) return;
+  if (!confirm("¿Eliminar este juego del grupo?")) return;
+  try {
+    const data = await api(`/api/groups/${group.id}/custom-games/${gameId}`, {
+      method: "DELETE",
+    });
+    state.customGames = data.custom_games || [];
+    renderCustomGames();
+    if (state.hasCalculated) {
+      await calculateCommonGames(false);
+    }
+    showToast("Juego eliminado");
   } catch (err) {
     showToast(err.message, "err");
   }
@@ -485,7 +625,7 @@ async function calculateCommonGames(refresh = false) {
   document.getElementById("winnerBanner").classList.add("hidden");
   state.winnerKey = null;
 
-  resultsEl.innerHTML = `<div class="empty-state">⏳ Consultando bibliotecas de Steam...</div>`;
+  resultsEl.innerHTML = `<div class="empty-state">⏳ Calculando juegos en común...</div>`;
 
   try {
     const data = await api(
@@ -493,6 +633,7 @@ async function calculateCommonGames(refresh = false) {
     );
 
     state.commonGames = data.common_games || [];
+    state.hasCalculated = true;
     sortCommonGames();
 
     const warningsBox = document.getElementById("warningsBox");
@@ -509,6 +650,7 @@ async function calculateCommonGames(refresh = false) {
     renderGames();
     if (refresh) showToast("Bibliotecas actualizadas desde Steam");
   } catch (err) {
+    state.hasCalculated = false;
     resultsEl.innerHTML = `<div class="empty-state">❌ ${escapeHtml(err.message)}</div>`;
     showToast(err.message, "err");
   } finally {
@@ -607,7 +749,7 @@ function renderGames() {
   if (!games.length) {
     resultsEl.innerHTML = `
       <div class="empty-state">
-        No se encontraron juegos con estos filtros. Prueba desmarcar "Solo favoritos" o revisa la privacidad de Steam.
+        No se encontraron juegos con estos filtros. Prueba cambiar los filtros o agregar juegos web abajo.
       </div>
     `;
     return;
@@ -617,9 +759,6 @@ function renderGames() {
     .map((g, i) => {
       const isWinner = g.game_key === state.winnerKey;
       const safeKey = escapeHtml(g.game_key).replace(/'/g, "\\'");
-      const hoursHtml = Object.entries(g.hours_by_member || {})
-        .map(([name, h]) => `<span class="hour-chip">${escapeHtml(name)}: ${h}h</span>`)
-        .join("");
 
       const cardClasses = [
         "game-card",
@@ -630,9 +769,14 @@ function renderGames() {
         .filter(Boolean)
         .join(" ");
 
-      return `
-        <article class="${cardClasses}" id="game-${escapeHtml(g.game_key)}">
-          <div class="game-rank">${isWinner ? "🏆" : i + 1}</div>
+      let thumbHtml = "";
+      let sourceBadge = "";
+      let metaHtml = "";
+      let breakdownHtml = "";
+      let launchActions = "";
+
+      if (g.source === "steam") {
+        thumbHtml = `
           <img
             class="game-thumb"
             src="${escapeHtml(g.image_url)}"
@@ -640,16 +784,49 @@ function renderGames() {
             loading="lazy"
             onerror="this.style.visibility='hidden'"
           />
+        `;
+        metaHtml = `${g.players_who_played}/${g.total_players} ya lo jugaron · ${g.total_hours}h acumuladas`;
+        const hoursHtml = Object.entries(g.hours_by_member || {})
+          .map(([name, h]) => `<span class="hour-chip">${escapeHtml(name)}: ${h}h</span>`)
+          .join("");
+        breakdownHtml = `<div class="game-hours-breakdown">${hoursHtml}</div>`;
+        launchActions = `
+          <a class="btn btn-secondary btn-sm" href="steam://run/${g.appid}" title="Abrir directamente en Steam">
+            ▶ Jugar
+          </a>
+          <a class="btn btn-ghost btn-sm" href="https://store.steampowered.com/app/${g.appid}" target="_blank" rel="noopener">
+            Tienda ↗
+          </a>
+        `;
+      } else if (g.source === "web") {
+        thumbHtml = `<div class="game-thumb-placeholder is-web">🌐</div>`;
+        sourceBadge = `<span class="badge-web">🌐 Web</span>`;
+        metaHtml = `Juego de navegador · Disponible para todos en llamada`;
+        launchActions = isSafeHttpUrl(g.url)
+          ? `<a class="btn btn-accent btn-sm" href="${escapeHtml(g.url)}" target="_blank" rel="noopener">🌐 Jugar ↗</a>`
+          : "";
+      } else {
+        thumbHtml = `<div class="game-thumb-placeholder is-platform">🕹️</div>`;
+        sourceBadge = `<span class="badge-platform">🕹️ ${escapeHtml(g.platform)}</span>`;
+        metaHtml = `Todos en llamada (${g.total_players}/${g.total_players}) marcaron "Lo tengo"`;
+        launchActions = isSafeHttpUrl(g.url)
+          ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(g.url)}" target="_blank" rel="noopener">Abrir ↗</a>`
+          : "";
+      }
+
+      return `
+        <article class="${cardClasses}" id="game-${escapeHtml(g.game_key)}">
+          <div class="game-rank">${isWinner ? "🏆" : i + 1}</div>
+          ${thumbHtml}
           <div class="game-info">
             <div class="game-title-row">
               <span class="game-title">${escapeHtml(g.name)}</span>
+              ${sourceBadge}
               ${g.is_favorite ? `<span class="badge-fav">★ Favorito</span>` : ""}
               ${g.is_hidden ? `<span class="badge-hidden">Oculto</span>` : ""}
             </div>
-            <div class="game-meta">
-              ${g.players_who_played}/${g.total_players} ya lo jugaron · ${g.total_hours}h acumuladas
-            </div>
-            <div class="game-hours-breakdown">${hoursHtml}</div>
+            <div class="game-meta">${metaHtml}</div>
+            ${breakdownHtml}
           </div>
           <div class="game-actions">
             <div class="pref-buttons">
@@ -664,12 +841,7 @@ function renderGames() {
                 onclick="toggleHidden('${safeKey}')"
               >${g.is_hidden ? "👁️" : "🚫"}</button>
             </div>
-            <a class="btn btn-secondary btn-sm" href="steam://run/${g.appid}" title="Abrir directamente en Steam">
-              ▶ Jugar
-            </a>
-            <a class="btn btn-ghost btn-sm" href="https://store.steampowered.com/app/${g.appid}" target="_blank" rel="noopener">
-              Tienda ↗
-            </a>
+            ${launchActions}
           </div>
         </article>
       `;
@@ -685,13 +857,20 @@ function pickRandomGame() {
   state.winnerKey = pick.game_key;
   renderGames();
 
+  let actionHtml = `<span class="pill">🕹️ ${escapeHtml(pick.platform)}</span>`;
+  if (pick.source === "steam") {
+    actionHtml = `<a class="btn btn-accent btn-sm" href="steam://run/${pick.appid}">▶ Abrir en Steam</a>`;
+  } else if (isSafeHttpUrl(pick.url)) {
+    actionHtml = `<a class="btn btn-accent btn-sm" href="${escapeHtml(pick.url)}" target="_blank" rel="noopener">🌐 Abrir juego ↗</a>`;
+  }
+
   const banner = document.getElementById("winnerBanner");
   banner.innerHTML = `
     <div>
       <div class="muted" style="font-size:0.78rem;">🎲 El destino eligió por ustedes:</div>
       <strong style="font-size:1.15rem; color: var(--accent);">${escapeHtml(pick.name)}</strong>
     </div>
-    <a class="btn btn-accent btn-sm" href="steam://run/${pick.appid}">▶ Abrir en Steam</a>
+    ${actionHtml}
   `;
   banner.classList.remove("hidden");
 
@@ -751,6 +930,7 @@ document.getElementById("createGroupForm").addEventListener("submit", async (e) 
     state.groups.push(created);
     setActiveGroup(created.id);
     renderGroups();
+    await loadCustomGames();
     showToast(`Grupo "${created.name}" creado`);
   } catch (err) {
     showToast(err.message, "err");
@@ -770,7 +950,7 @@ document.getElementById("joinGroupForm").addEventListener("submit", async (e) =>
     if (idx === -1) state.groups.push(joined);
     else state.groups[idx] = joined;
     setActiveGroup(joined.id);
-    await loadInvites();
+    await Promise.all([loadInvites(), loadCustomGames()]);
     renderGroups();
     showToast(`Te uniste a "${joined.name}"`);
   } catch (err) {
@@ -778,9 +958,10 @@ document.getElementById("joinGroupForm").addEventListener("submit", async (e) =>
   }
 });
 
-document.getElementById("groupSelect").addEventListener("change", (e) => {
+document.getElementById("groupSelect").addEventListener("change", async (e) => {
   setActiveGroup(Number(e.target.value));
   renderGroups();
+  await loadCustomGames();
 });
 
 document.getElementById("btnCopyInvite").onclick = async () => {
@@ -804,6 +985,7 @@ document.getElementById("btnDeleteGroup").onclick = async () => {
     state.groups = state.groups.filter((g) => g.id !== group.id);
     setActiveGroup(state.groups[0]?.id || null);
     renderGroups();
+    if (state.currentGroupId) await loadCustomGames();
     showToast("Grupo eliminado");
   } catch (err) {
     showToast(err.message, "err");
@@ -819,6 +1001,7 @@ document.getElementById("btnLeaveGroup").onclick = async () => {
     state.groups = state.groups.filter((g) => g.id !== group.id);
     setActiveGroup(state.groups[0]?.id || null);
     renderGroups();
+    if (state.currentGroupId) await loadCustomGames();
     showToast("Saliste del grupo");
   } catch (err) {
     showToast(err.message, "err");
@@ -857,6 +1040,64 @@ document.getElementById("addMemberForm").addEventListener("submit", async (e) =>
   }
 });
 
+// Formulario de Juegos Web y Otras Plataformas
+document.getElementById("btnToggleCustomForm").onclick = () => {
+  const form = document.getElementById("addCustomGameForm");
+  form.classList.toggle("hidden");
+  if (!form.classList.contains("hidden")) {
+    updateCustomFormFields();
+    document.getElementById("inpCustomName").focus();
+  }
+};
+
+document.getElementById("btnCancelCustomForm").onclick = () => {
+  document.getElementById("addCustomGameForm").classList.add("hidden");
+};
+
+document.getElementById("selCustomType").addEventListener("change", updateCustomFormFields);
+
+document.getElementById("addCustomGameForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const group = getActiveGroup();
+  if (!group) return;
+
+  const gameType = document.getElementById("selCustomType").value;
+  const nameInp = document.getElementById("inpCustomName");
+  const platInp = document.getElementById("inpCustomPlatform");
+  const urlInp = document.getElementById("inpCustomUrl");
+  const btn = document.getElementById("btnSaveCustomGame");
+
+  btn.disabled = true;
+  btn.textContent = "Guardando...";
+  try {
+    const data = await api(`/api/groups/${group.id}/custom-games`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: nameInp.value,
+        game_type: gameType,
+        platform: gameType === "platform" ? platInp.value : "Web",
+        url: urlInp.value || null,
+        i_own: true,
+      }),
+    });
+    state.customGames = data.custom_games || [];
+    nameInp.value = "";
+    platInp.value = "";
+    urlInp.value = "";
+    document.getElementById("addCustomGameForm").classList.add("hidden");
+    renderCustomGames();
+    showToast("Juego agregado al grupo");
+    if (state.hasCalculated) {
+      await calculateCommonGames(false);
+    }
+  } catch (err) {
+    showToast(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Guardar juego";
+  }
+});
+
 // Tabs de invitar amigos
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -878,6 +1119,7 @@ document.getElementById("btnCalculate").onclick = () => calculateCommonGames(fal
 document.getElementById("btnRefresh").onclick = () => calculateCommonGames(true);
 document.getElementById("btnRandom").onclick = pickRandomGame;
 document.getElementById("inpSearchGame").addEventListener("input", renderGames);
+
 document.getElementById("chkFavoritesOnly").addEventListener("change", (e) => {
   if (e.target.checked) {
     document.getElementById("chkShowHidden").checked = false;
@@ -891,8 +1133,9 @@ document.getElementById("chkShowHidden").addEventListener("change", (e) => {
   }
   renderGames();
 });
+
 document.getElementById("chkPlayedOnly").addEventListener("change", () => {
-  if (state.commonGames.length) calculateCommonGames(false);
+  if (state.hasCalculated) calculateCommonGames(false);
 });
 
 init();

@@ -71,3 +71,25 @@ class GroupGamePreference(Base):
     game_key = Column(String(64), nullable=False)
     is_favorite = Column(Boolean, nullable=False, default=False)
     is_hidden = Column(Boolean, nullable=False, default=False)
+
+class GroupCustomGame(Base):
+    __tablename__ = "group_custom_games"
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    game_type = Column(String(20), nullable=False, default="platform")  # "web" o "platform"
+    platform = Column(String(40), nullable=False, default="Otra")
+    url = Column(String(500), nullable=True)
+    created_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
+class CustomGameOwner(Base):
+    __tablename__ = "custom_game_owners"
+    __table_args__ = (
+        UniqueConstraint("custom_game_id", "member_id", name="uq_custom_game_owner"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    custom_game_id = Column(Integer, ForeignKey("group_custom_games.id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(Integer, ForeignKey("group_members.id", ondelete="CASCADE"), nullable=False, index=True)

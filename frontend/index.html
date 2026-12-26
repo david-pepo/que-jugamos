@@ -190,12 +190,12 @@
               </label>
               <label class="checkbox-label">
                 <input type="checkbox" id="chkShowHidden" />
-                <span>Ver ocultos <span id="hiddenCountLabel">(0)</span></span>
+                <span>Solo ocultos <span id="hiddenCountLabel">(0)</span></span>
               </label>
             </div>
             <input id="inpSearchGame" type="text" class="search-games" placeholder="Filtrar juego..." />
           </div>
-          
+
           <div id="warningsBox" class="warnings-box hidden"></div>
           <div id="winnerBanner" class="winner-banner hidden"></div>
 
@@ -206,6 +206,49 @@
           </div>
         </section>
       </div>
+
+      <!-- JUEGOS WEB Y OTRAS PLATAFORMAS -->
+      <section id="customGamesCard" class="card hidden">
+        <div class="card-header">
+          <div>
+            <h2>🌐 Juegos Web y otras plataformas</h2>
+            <p class="muted" style="font-size:0.84rem; margin-top:4px;">
+              Los juegos de navegador están disponibles para todos. En los de otras plataformas (Epic, Riot, Game Pass...), cada miembro marca <strong>Lo tengo</strong>.
+            </p>
+          </div>
+          <div class="row">
+            <span id="customGamesCounter" class="pill">0</span>
+            <button id="btnToggleCustomForm" class="btn btn-primary btn-sm">+ Agregar juego</button>
+          </div>
+        </div>
+
+        <form id="addCustomGameForm" class="custom-game-form hidden">
+          <div class="custom-form-grid">
+            <select id="selCustomType">
+              <option value="web">🌐 Juego de navegador (todos pueden jugar)</option>
+              <option value="platform">🕹️ Otra plataforma (requiere "Lo tengo")</option>
+            </select>
+            <input id="inpCustomName" type="text" placeholder="Nombre del juego (ej. Gartic Phone, Valorant...)" required maxlength="120" />
+            <input id="inpCustomPlatform" type="text" list="platformSuggestions" placeholder="Plataforma (Epic Games, Riot...)" class="hidden" maxlength="40" />
+            <datalist id="platformSuggestions">
+              <option value="Epic Games"></option>
+              <option value="Riot Games"></option>
+              <option value="Xbox Game Pass"></option>
+              <option value="Battle.net"></option>
+              <option value="EA App"></option>
+              <option value="Ubisoft Connect"></option>
+              <option value="Minecraft"></option>
+            </datalist>
+            <input id="inpCustomUrl" type="text" placeholder="Enlace del juego (ej. https://garticphone.com)" required maxlength="500" />
+          </div>
+          <div class="row" style="justify-content: flex-end; margin-top: 10px;">
+            <button type="button" id="btnCancelCustomForm" class="btn btn-ghost btn-sm">Cancelar</button>
+            <button type="submit" id="btnSaveCustomGame" class="btn btn-accent btn-sm">Guardar juego</button>
+          </div>
+        </form>
+
+        <div id="customGamesList" class="custom-games-grid"></div>
+      </section>
     </main>
   </div>
 

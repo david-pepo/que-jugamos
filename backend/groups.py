@@ -6,7 +6,14 @@ from sqlalchemy.orm import Session
 
 from backend.auth import get_current_user
 from backend.database import get_db
-from backend.models import Group, GroupGamePreference, GroupMember, User
+from backend.models import (
+    CustomGameOwner,
+    Group,
+    GroupCustomGame,
+    GroupGamePreference,
+    GroupMember,
+    User,
+)
 from backend.steam import (
     get_owned_games,
     get_player_summaries,
@@ -36,12 +43,44 @@ class GamePreferenceUpdate(BaseModel):
     is_hidden: bool | None = None
 
 
+class CustomGameCreate(BaseModel):
+    name: str
+    game_type: str = "platform"  # "web" | "platform"
+    platform: str | None = None
+    url: str | None = None
+    i_own: bool = True
+
+
 def _generate_invite_code(db: Session) -> str:
     while True:
         code = secrets.token_hex(4).upper()
         exists = db.scalar(select(Group).where(Group.invite_code == code))
         if not exists:
             return code
+
+
+def _normalize_url(raw_url: str | None, required: bool = False) -> str | None:
+    url = (raw_url or "").strip()
+    if not url:
+        if required:
+            raise HTTPException(
+                status_code=400,
+                detail="Los juegos de navegador necesitan un enlace (ej. https://garticphone.com)",
+            )
+        return None
+
+    lower = url.lower()
+    if lower.startswith(("javascript:", "data:", "vbscript:")):
+        raise HTTPException(status_code=400, detail="Enlace no permitido")
+
+    if not lower.startswith(("http://", "https://")):
+        if "://" in url:
+            raise HTTPException(status_code=400, detail="El enlace debe usar http:// o https://")
+        url = f"https://{url}"
+
+    if len(url) > 500:
+        raise HTTPException(status_code=400, detail="El enlace es demasiado largo")
+    return url
 
 
 def _claim_pending_invites(db: Session, user: User) -> None:
@@ -97,6 +136,57 @@ def _get_accessible_group(db: Session, group_id: int, user: User) -> Group:
     if not is_member:
         raise HTTPException(status_code=403, detail="No perteneces a este grupo")
     return group
+
+
+def _get_my_member(group: Group, user: User) -> GroupMember | None:
+    return next(
+        (m for m in group.members if m.user_id == user.id and m.status == "accepted"),
+        None,
+    )
+
+
+def _serialize_custom_games(
+    db: Session, group: Group, my_member_id: int | None
+) -> list[dict]:
+    games = db.scalars(
+        select(GroupCustomGame)
+        .where(GroupCustomGame.group_id == group.id)
+        .order_by(GroupCustomGame.id.desc())
+    ).all()
+    if not games:
+        return []
+
+    game_ids = [g.id for g in games]
+    owners = db.scalars(
+        select(CustomGameOwner).where(CustomGameOwner.custom_game_id.in_(game_ids))
+    ).all()
+
+    owners_by_game: dict[int, set[int]] = {}
+    for o in owners:
+        owners_by_game.setdefault(o.custom_game_id, set()).add(o.member_id)
+
+    accepted_by_id = {m.id: m.display_name for m in group.members if m.status == "accepted"}
+
+    serialized = []
+    for g in games:
+        owner_ids = [
+            mid for mid in owners_by_game.get(g.id, set()) if mid in accepted_by_id
+        ]
+        owner_names = [accepted_by_id[mid] for mid in owner_ids]
+        serialized.append(
+            {
+                "id": g.id,
+                "game_key": f"custom:{g.id}",
+                "name": g.name,
+                "game_type": g.game_type,
+                "platform": g.platform,
+                "url": g.url,
+                "owner_member_ids": owner_ids,
+                "owner_names": owner_names,
+                "i_own": True if g.game_type == "web" else (my_member_id in owner_ids),
+            }
+        )
+    return serialized
 
 
 @router.patch("/me/steam")
@@ -283,6 +373,15 @@ def delete_group(
     group = _get_accessible_group(db, group_id, user)
     if group.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Solo el creador puede eliminar el grupo")
+
+    custom_ids = db.scalars(
+        select(GroupCustomGame.id).where(GroupCustomGame.group_id == group.id)
+    ).all()
+    if custom_ids:
+        db.execute(
+            delete(CustomGameOwner).where(CustomGameOwner.custom_game_id.in_(custom_ids))
+        )
+    db.execute(delete(GroupCustomGame).where(GroupCustomGame.group_id == group.id))
     db.execute(delete(GroupGamePreference).where(GroupGamePreference.group_id == group.id))
     db.delete(group)
     db.commit()
@@ -306,6 +405,7 @@ def leave_group(
     if not member:
         raise HTTPException(status_code=404, detail="No eres miembro de este grupo")
 
+    db.execute(delete(CustomGameOwner).where(CustomGameOwner.member_id == member.id))
     db.delete(member)
     db.commit()
     return {"ok": True}
@@ -444,9 +544,150 @@ def remove_member(
     if member.user_id == group.owner_id:
         raise HTTPException(status_code=400, detail="No se puede quitar al creador del grupo")
 
+    db.execute(delete(CustomGameOwner).where(CustomGameOwner.member_id == member.id))
     db.delete(member)
     db.commit()
     return {"ok": True}
+
+
+# --- Juegos Web y Otras Plataformas ---
+@router.get("/groups/{group_id}/custom-games")
+def list_custom_games(
+    group_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    my_member = _get_my_member(group, user)
+    return {
+        "custom_games": _serialize_custom_games(
+            db, group, my_member.id if my_member else None
+        )
+    }
+
+
+@router.post("/groups/{group_id}/custom-games")
+def create_custom_game(
+    group_id: int,
+    payload: CustomGameCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="El juego necesita un nombre")
+    if len(name) > 120:
+        raise HTTPException(status_code=400, detail="Nombre demasiado largo (máximo 120 caracteres)")
+
+    game_type = payload.game_type.strip().lower()
+    if game_type not in ("web", "platform"):
+        raise HTTPException(status_code=400, detail="Tipo de juego inválido")
+
+    if game_type == "web":
+        platform = "Web"
+        url = _normalize_url(payload.url, required=True)
+    else:
+        platform = (payload.platform or "").strip() or "Otra"
+        if len(platform) > 40:
+            platform = platform[:40]
+        url = _normalize_url(payload.url, required=False)
+
+    custom_game = GroupCustomGame(
+        group_id=group.id,
+        name=name,
+        game_type=game_type,
+        platform=platform,
+        url=url,
+        created_by_user_id=user.id,
+    )
+    db.add(custom_game)
+    db.flush()
+
+    my_member = _get_my_member(group, user)
+    if game_type == "platform" and payload.i_own and my_member:
+        db.add(
+            CustomGameOwner(
+                custom_game_id=custom_game.id,
+                member_id=my_member.id,
+            )
+        )
+
+    db.commit()
+    all_games = _serialize_custom_games(db, group, my_member.id if my_member else None)
+    return {"custom_games": all_games}
+
+
+@router.post("/groups/{group_id}/custom-games/{game_id}/toggle-own")
+def toggle_custom_game_own(
+    group_id: int,
+    game_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    my_member = _get_my_member(group, user)
+    if not my_member:
+        raise HTTPException(status_code=403, detail="No eres miembro activo de este grupo")
+
+    game = db.scalar(
+        select(GroupCustomGame)
+        .where(GroupCustomGame.id == game_id)
+        .where(GroupCustomGame.group_id == group.id)
+    )
+    if not game:
+        raise HTTPException(status_code=404, detail="Juego no encontrado")
+    if game.game_type == "web":
+        raise HTTPException(
+            status_code=400,
+            detail="Los juegos de navegador ya están disponibles para todos",
+        )
+
+    existing = db.scalar(
+        select(CustomGameOwner)
+        .where(CustomGameOwner.custom_game_id == game.id)
+        .where(CustomGameOwner.member_id == my_member.id)
+    )
+    if existing:
+        db.delete(existing)
+    else:
+        db.add(CustomGameOwner(custom_game_id=game.id, member_id=my_member.id))
+
+    db.commit()
+    return {"custom_games": _serialize_custom_games(db, group, my_member.id)}
+
+
+@router.delete("/groups/{group_id}/custom-games/{game_id}")
+def delete_custom_game(
+    group_id: int,
+    game_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = _get_accessible_group(db, group_id, user)
+    game = db.scalar(
+        select(GroupCustomGame)
+        .where(GroupCustomGame.id == game_id)
+        .where(GroupCustomGame.group_id == group.id)
+    )
+    if not game:
+        raise HTTPException(status_code=404, detail="Juego no encontrado")
+
+    db.execute(delete(CustomGameOwner).where(CustomGameOwner.custom_game_id == game.id))
+    db.execute(
+        delete(GroupGamePreference)
+        .where(GroupGamePreference.group_id == group.id)
+        .where(GroupGamePreference.game_key == f"custom:{game.id}")
+    )
+    db.delete(game)
+    db.commit()
+
+    my_member = _get_my_member(group, user)
+    return {
+        "custom_games": _serialize_custom_games(
+            db, group, my_member.id if my_member else None
+        )
+    }
 
 
 @router.put("/groups/{group_id}/game-preferences")
@@ -525,73 +766,117 @@ async def get_common_games(
 
     for m in in_call_members:
         if not m.steam_id:
-            warnings.append(f"{m.display_name} no tiene SteamID vinculado (se omitió).")
+            warnings.append(f"{m.display_name} no tiene SteamID vinculado (se omitió en Steam).")
             continue
 
         games = await get_owned_games(db, m.steam_id, force_refresh=refresh)
         if not games:
             warnings.append(
-                f"{m.display_name} tiene la biblioteca de Steam privada o sin juegos (se omitió)."
+                f"{m.display_name} tiene la biblioteca de Steam privada o sin juegos (se omitió en Steam)."
             )
             continue
 
         libraries.append((m, {g["appid"]: g for g in games}))
 
-    if len(libraries) < 2:
-        return {
-            "common_games": [],
-            "included_members": [m.display_name for m, _ in libraries],
-            "warnings": warnings,
-        }
-
-    # Cargar preferencias del grupo (favoritos y ocultos)
+    # Preferencias del grupo (favoritos y ocultos)
     prefs = db.scalars(
         select(GroupGamePreference).where(GroupGamePreference.group_id == group.id)
     ).all()
     pref_map = {p.game_key: p for p in prefs}
 
-    common_ids = set(libraries[0][1].keys())
-    for _, lib in libraries[1:]:
-        common_ids &= set(lib.keys())
-
     results = []
-    for appid in common_ids:
-        name = libraries[0][1][appid]["name"]
-        total_hours = 0.0
-        players_who_played = 0
-        hours_by_member = {}
 
-        for m, lib in libraries:
-            h = lib[appid]["hours"]
-            total_hours += h
-            hours_by_member[m.display_name] = h
-            if h > 0:
-                players_who_played += 1
+    # 1. Intersección de Steam (si hay al menos 2 bibliotecas públicas)
+    if len(libraries) >= 2:
+        common_ids = set(libraries[0][1].keys())
+        for _, lib in libraries[1:]:
+            common_ids &= set(lib.keys())
 
-        if played_only and players_who_played == 0:
-            continue
+        for appid in common_ids:
+            name = libraries[0][1][appid]["name"]
+            total_hours = 0.0
+            players_who_played = 0
+            hours_by_member = {}
 
-        game_key = f"steam:{appid}"
-        pref = pref_map.get(game_key)
+            for m, lib in libraries:
+                h = lib[appid]["hours"]
+                total_hours += h
+                hours_by_member[m.display_name] = h
+                if h > 0:
+                    players_who_played += 1
 
-        results.append(
-            {
-                "game_key": game_key,
-                "appid": appid,
-                "name": name,
-                "total_hours": round(total_hours, 1),
-                "players_who_played": players_who_played,
-                "total_players": len(libraries),
-                "hours_by_member": hours_by_member,
-                "image_url": f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
-                "is_favorite": pref.is_favorite if pref else False,
-                "is_hidden": pref.is_hidden if pref else False,
-            }
-        )
+            if played_only and players_who_played == 0:
+                continue
 
-    # Primero favoritos, luego actividad del grupo, y ocultos al final
+            game_key = f"steam:{appid}"
+            pref = pref_map.get(game_key)
+
+            results.append(
+                {
+                    "game_key": game_key,
+                    "source": "steam",
+                    "platform": "Steam",
+                    "appid": appid,
+                    "url": f"https://store.steampowered.com/app/{appid}",
+                    "name": name,
+                    "total_hours": round(total_hours, 1),
+                    "players_who_played": players_who_played,
+                    "total_players": len(libraries),
+                    "hours_by_member": hours_by_member,
+                    "image_url": f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+                    "is_favorite": pref.is_favorite if pref else False,
+                    "is_hidden": pref.is_hidden if pref else False,
+                }
+            )
+
+    # 2. Juegos Web y Otras Plataformas del grupo
+    custom_games = db.scalars(
+        select(GroupCustomGame).where(GroupCustomGame.group_id == group.id)
+    ).all()
+
+    if custom_games:
+        custom_ids = [cg.id for cg in custom_games]
+        all_owners = db.scalars(
+            select(CustomGameOwner).where(CustomGameOwner.custom_game_id.in_(custom_ids))
+        ).all()
+        owners_map: dict[int, set[int]] = {}
+        for o in all_owners:
+            owners_map.setdefault(o.custom_game_id, set()).add(o.member_id)
+
+        in_call_ids = {m.id for m in in_call_members}
+        for cg in custom_games:
+            if cg.game_type == "platform" and not in_call_ids.issubset(
+                owners_map.get(cg.id, set())
+            ):
+                continue
+
+            game_key = f"custom:{cg.id}"
+            pref = pref_map.get(game_key)
+            results.append(
+                {
+                    "game_key": game_key,
+                    "source": cg.game_type,  # "web" o "platform"
+                    "platform": cg.platform,
+                    "appid": None,
+                    "url": cg.url,
+                    "name": cg.name,
+                    "total_hours": 0.0,
+                    "players_who_played": len(in_call_members),
+                    "total_players": len(in_call_members),
+                    "hours_by_member": {},
+                    "image_url": None,
+                    "is_favorite": pref.is_favorite if pref else False,
+                    "is_hidden": pref.is_hidden if pref else False,
+                }
+            )
+
     results.sort(
-        key=lambda g: (not g["is_hidden"], g["is_favorite"], g["players_who_played"], g["total_hours"]),
+        key=lambda g: (
+            not g["is_hidden"],
+            g["is_favorite"],
+            g["players_who_played"],
+            g["total_hours"],
+        ),
         reverse=True,
     )
 
